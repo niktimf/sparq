@@ -52,19 +52,19 @@ const KCP_FASTACK_LIMIT: u32 = 5; // max times to trigger fastack
 
 /// Read `conv` from raw buffer
 pub fn get_conv(mut buf: &[u8]) -> u32 {
-    assert!(buf.len() >= KCP_OVERHEAD as usize);
+    assert!(buf.len() >= KCP_OVERHEAD);
     buf.get_u32_le()
 }
 
 /// Set `conv` to raw buffer
 pub fn set_conv(mut buf: &mut [u8], conv: u32) {
-    assert!(buf.len() >= KCP_OVERHEAD as usize);
+    assert!(buf.len() >= KCP_OVERHEAD);
     buf.put_u32_le(conv)
 }
 
 /// Get `sn` from raw buffer
 pub fn get_sn(buf: &[u8]) -> u32 {
-    assert!(buf.len() >= KCP_OVERHEAD as usize);
+    assert!(buf.len() >= KCP_OVERHEAD);
     (&buf[12..]).get_u32_le()
 }
 
@@ -134,7 +134,7 @@ impl KcpSegment {
     }
 
     fn encoded_len(&self) -> usize {
-        KCP_OVERHEAD as usize + self.data.len()
+        KCP_OVERHEAD + self.data.len()
     }
 }
 
@@ -356,7 +356,7 @@ impl<Output> Kcp<Output> {
             mss: KCP_MTU_DEF - KCP_OVERHEAD,
             stream,
 
-            buf: BytesMut::with_capacity((KCP_MTU_DEF + KCP_OVERHEAD) as usize * 3),
+            buf: BytesMut::with_capacity((KCP_MTU_DEF + KCP_OVERHEAD) * 3),
 
             snd_queue: VecDeque::new(),
             rcv_queue: VecDeque::new(),
@@ -497,8 +497,8 @@ impl<Output> Kcp<Output> {
         if self.stream {
             if let Some(old) = self.snd_queue.back_mut() {
                 let l = old.data.len();
-                if l < self.mss as usize {
-                    let capacity = self.mss as usize - l;
+                if l < self.mss {
+                    let capacity = self.mss - l;
                     let extend = cmp::min(buf.len(), capacity);
 
                     trace!(
@@ -522,10 +522,10 @@ impl<Output> Kcp<Output> {
             }
         }
 
-        let count = if buf.len() <= self.mss as usize {
+        let count = if buf.len() <= self.mss {
             1
         } else {
-            (buf.len() + self.mss as usize - 1) / self.mss as usize
+            buf.len().div_ceil(self.mss)
         };
 
         if count >= KCP_WND_RCV as usize {
@@ -539,7 +539,7 @@ impl<Output> Kcp<Output> {
         let count = cmp::max(1, count);
 
         for i in 0..count {
-            let size = cmp::min(self.mss as usize, buf.len());
+            let size = cmp::min(self.mss, buf.len());
 
             let (lf, rt) = buf.split_at(size);
 
@@ -564,11 +564,7 @@ impl<Output> Kcp<Output> {
             self.rx_srtt = rtt;
             self.rx_rttval = rtt / 2;
         } else {
-            let delta = if rtt > self.rx_srtt {
-                rtt - self.rx_srtt
-            } else {
-                self.rx_srtt - rtt
-            };
+            let delta = rtt.abs_diff(self.rx_srtt);
             self.rx_rttval = self.rx_rttval.saturating_mul(3).saturating_add(delta) / 4;
             self.rx_srtt = self.rx_srtt.saturating_mul(7).saturating_add(rtt) / 8;
             if self.rx_srtt < 1 {
@@ -713,7 +709,7 @@ impl<Output> Kcp<Output> {
 
         trace!("[RI] {} bytes", buf.len());
 
-        if buf.len() < KCP_OVERHEAD as usize {
+        if buf.len() < KCP_OVERHEAD {
             debug!(
                 "input bufsize={} too small, at least {}",
                 buf.len(),
@@ -728,7 +724,7 @@ impl<Output> Kcp<Output> {
         let mut latest_ts = 0;
 
         let mut buf = Cursor::new(buf);
-        while buf.remaining() >= KCP_OVERHEAD as usize {
+        while buf.remaining() >= KCP_OVERHEAD {
             let conv = buf.get_u32_le();
             if conv != self.conv {
                 // This allows getting conv from this call, which allows us to allocate
@@ -751,7 +747,7 @@ impl<Output> Kcp<Output> {
             let una = buf.get_u32_le();
             let len = buf.get_u32_le() as usize;
 
-            if buf.remaining() < len as usize {
+            if buf.remaining() < len {
                 debug!(
                     "input bufsize={} payload length={} remaining={} not match",
                     input_size,
@@ -974,7 +970,7 @@ impl<Output> Kcp<Output> {
         self.mtu = mtu;
         self.mss = self.mtu - KCP_OVERHEAD;
 
-        let target_size = ((mtu + KCP_OVERHEAD) * 3) as usize;
+        let target_size = (mtu + KCP_OVERHEAD) * 3;
         if target_size > self.buf.capacity() {
             self.buf.reserve(target_size - self.buf.capacity());
         }
@@ -989,13 +985,8 @@ impl<Output> Kcp<Output> {
     }
 
     /// Set check interval
-    pub fn set_interval(&mut self, mut interval: u32) {
-        if interval > 5000 {
-            interval = 5000;
-        } else if interval < 10 {
-            interval = 10;
-        }
-        self.interval = interval;
+    pub fn set_interval(&mut self, interval: u32) {
+        self.interval = interval.clamp(10, 5000);
     }
 
     /// Set nodelay
@@ -1032,7 +1023,7 @@ impl<Output> Kcp<Output> {
     /// set maximum window size: `sndwnd=32`, `rcvwnd=32` by default
     pub fn set_wndsize(&mut self, sndwnd: u16, rcvwnd: u16) {
         if sndwnd > 0 {
-            self.snd_wnd = sndwnd as u16;
+            self.snd_wnd = sndwnd;
         }
 
         if rcvwnd > 0 {
@@ -1079,7 +1070,7 @@ impl<Output> Kcp<Output> {
     /// KCP header size
     #[inline]
     pub fn header_len() -> usize {
-        KCP_OVERHEAD as usize
+        KCP_OVERHEAD
     }
 
     /// Enabled stream or not
@@ -1112,7 +1103,7 @@ impl<Output: Write> Kcp<Output> {
         // flush acknowledges
         // while let Some((sn, ts)) = self.acklist.pop_front() {
         for &(sn, ts) in &self.acklist {
-            if self.buf.len() + KCP_OVERHEAD as usize > self.mtu as usize {
+            if self.buf.len() + KCP_OVERHEAD > self.mtu {
                 self.output.write_all(&self.buf)?;
                 self.buf.clear();
             }
@@ -1127,7 +1118,7 @@ impl<Output: Write> Kcp<Output> {
 
     fn _flush_probe_commands(&mut self, cmd: u8, segment: &mut KcpSegment) -> KcpResult<()> {
         segment.cmd = cmd;
-        if self.buf.len() + KCP_OVERHEAD as usize > self.mtu as usize {
+        if self.buf.len() + KCP_OVERHEAD > self.mtu {
             self.output.write_all(&self.buf)?;
             self.buf.clear();
         }
@@ -1207,7 +1198,7 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
         // flush acknowledges
         // while let Some((sn, ts)) = self.acklist.pop_front() {
         for &(sn, ts) in &self.acklist {
-            if self.buf.len() + KCP_OVERHEAD as usize > self.mtu as usize {
+            if self.buf.len() + KCP_OVERHEAD > self.mtu {
                 self.output.write_all(&self.buf).await?;
                 self.buf.clear();
             }
@@ -1226,7 +1217,7 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
         segment: &mut KcpSegment,
     ) -> KcpResult<()> {
         segment.cmd = cmd;
-        if self.buf.len() + KCP_OVERHEAD as usize > self.mtu as usize {
+        if self.buf.len() + KCP_OVERHEAD > self.mtu {
             self.output.write_all(&self.buf).await?;
             self.buf.clear();
         }

@@ -3,8 +3,13 @@ set -eu
 
 cd "$(dirname "$0")/.."
 cargo fmt --all --check
-cargo clippy --locked --all-targets --all-features
-cargo test --locked --no-default-features
-cargo test --locked --features fastack-conserve
-cargo test --locked --features tokio
-cargo test --locked --all-features
+
+check_features() {
+    cargo clippy --locked --all-targets "$@" -- -D warnings
+    cargo test --locked "$@"
+}
+
+check_features --no-default-features
+check_features --features fastack-conserve
+check_features --features tokio
+check_features --all-features
