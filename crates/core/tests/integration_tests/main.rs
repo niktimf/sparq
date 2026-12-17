@@ -1,3 +1,5 @@
+mod congestion;
+
 use assert2::{assert, check};
 use bytes::BytesMut;
 use rstest::rstest;

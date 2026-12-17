@@ -245,7 +245,8 @@ impl Session {
         }
 
         if timediff(self.snd_una, old_una) > 0 && self.cwnd < self.rmt_wnd {
-            let mss = self.mss;
+            // set_mtu bounds MSS to u32, so its square fits in u64.
+            let mss = self.mss as u64;
             if self.cwnd < self.ssthresh {
                 self.cwnd += 1;
                 self.incr += mss;
@@ -254,9 +255,9 @@ impl Session {
                     self.incr = mss;
                 }
                 self.incr += (mss * mss) / self.incr + (mss / 16);
-                if (usize::from(self.cwnd) + 1) * mss <= self.incr {
+                if (u64::from(self.cwnd) + 1) * mss <= self.incr {
                     // Cap bytes before converting the segment count to u16.
-                    let limit = usize::from(self.rmt_wnd).saturating_mul(mss);
+                    let limit = u64::from(self.rmt_wnd) * mss;
                     self.incr = self.incr.min(limit);
                     let cwnd = self.incr.div_ceil(mss);
                     self.cwnd = u16::try_from(cwnd).unwrap_or(self.rmt_wnd);

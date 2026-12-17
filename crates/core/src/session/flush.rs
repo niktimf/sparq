@@ -124,24 +124,25 @@ impl Session {
     }
 
     pub(super) fn finish_send(&mut self, batch: SendBatch) {
+        let mss = self.mss as u64;
         if batch.fast_resent {
             let inflight = self.snd_nxt.wrapping_sub(self.snd_una);
             self.ssthresh = (inflight as u16 / 2).max(KCP_THRESH_MIN);
             self.cwnd = self
                 .ssthresh
                 .saturating_add(u16::try_from(batch.fast_threshold).unwrap_or(u16::MAX));
-            self.incr = usize::from(self.cwnd) * self.mss;
+            self.incr = u64::from(self.cwnd) * mss;
         }
 
         if batch.lost {
             self.ssthresh = (batch.send_window / 2).max(KCP_THRESH_MIN);
             self.cwnd = 1;
-            self.incr = self.mss;
+            self.incr = mss;
         }
 
         if self.cwnd < 1 {
             self.cwnd = 1;
-            self.incr = self.mss;
+            self.incr = mss;
         }
     }
 }

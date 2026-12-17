@@ -138,7 +138,7 @@ pub struct Session {
     /// Maximum transmission count
     dead_link: u32,
     /// Congestion window in bytes
-    incr: usize,
+    incr: u64,
 
     snd_queue: VecDeque<KcpSegment>,
     rcv_queue: VecDeque<KcpSegment>,
