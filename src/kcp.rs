@@ -557,7 +557,9 @@ impl<Output> Kcp<Output> {
                 self.rx_srtt = 1;
             }
         }
-        let rto = self.rx_srtt.saturating_add(cmp::max(self.interval, self.rx_rttval.saturating_mul(4)));
+        let rto = self
+            .rx_srtt
+            .saturating_add(cmp::max(self.interval, self.rx_rttval.saturating_mul(4)));
         self.rx_rto = bound(self.rx_minrto, rto, KCP_RTO_MAX);
     }
 
@@ -574,7 +576,9 @@ impl<Output> Kcp<Output> {
             return;
         }
 
-        let acked = self.snd_buf.iter()
+        let acked = self
+            .snd_buf
+            .iter()
             .take_while(|seg| timediff(sn, seg.sn) >= 0)
             .position(|seg| seg.sn == sn);
         if let Some(i) = acked {
@@ -592,7 +596,7 @@ impl<Output> Kcp<Output> {
         }
     }
 
-    fn parse_fastack(&mut self, sn: u32, ts: u32) {
+    fn parse_fastack(&mut self, sn: u32, _ts: u32) {
         if timediff(sn, self.snd_una) < 0 || timediff(sn, self.snd_nxt) >= 0 {
             return;
         }
@@ -606,7 +610,7 @@ impl<Output> Kcp<Output> {
                     seg.fastack = seg.fastack.wrapping_add(1);
                 }
                 #[cfg(feature = "fastack-conserve")]
-                if timediff(ts, seg.ts) >= 0 {
+                if timediff(_ts, seg.ts) >= 0 {
                     seg.fastack = seg.fastack.wrapping_add(1);
                 }
             }
@@ -621,7 +625,9 @@ impl<Output> Kcp<Output> {
     fn parse_data(&mut self, new_segment: KcpSegment) {
         let sn = new_segment.sn;
 
-        if timediff(sn, self.rcv_nxt.wrapping_add(self.rcv_wnd as u32)) >= 0 || timediff(sn, self.rcv_nxt) < 0 {
+        if timediff(sn, self.rcv_nxt.wrapping_add(self.rcv_wnd as u32)) >= 0
+            || timediff(sn, self.rcv_nxt) < 0
+        {
             return;
         }
 
@@ -779,7 +785,9 @@ impl<Output> Kcp<Output> {
                         if timediff(sn, self.rcv_nxt) >= 0 {
                             let sbuf = match buf.chunk().get(..len) {
                                 Some(data) => BytesMut::from(data),
-                                None => return Err(Error::InvalidSegmentDataSize(len, buf.remaining())),
+                                None => {
+                                    return Err(Error::InvalidSegmentDataSize(len, buf.remaining()))
+                                }
                             };
 
                             let mut segment = KcpSegment::new_with_data(sbuf);
@@ -887,7 +895,7 @@ impl<Output> Kcp<Output> {
         }
 
         let mut ts_flush = self.ts_flush;
-        let mut tm_packet = u32::max_value();
+        let mut tm_packet = u32::MAX;
 
         if timediff(current, ts_flush) >= 10000 || timediff(current, ts_flush) < -10000 {
             ts_flush = current;
@@ -1174,7 +1182,7 @@ impl<Output: Write> Kcp<Output> {
         let resent = if self.fastresend > 0 {
             self.fastresend
         } else {
-            u32::max_value()
+            u32::MAX
         };
 
         let rtomin = if !self.nodelay { self.rx_rto >> 3 } else { 0 };
@@ -1189,7 +1197,10 @@ impl<Output: Write> Kcp<Output> {
                 need_send = true;
                 snd_segment.xmit += 1;
                 snd_segment.rto = self.rx_rto;
-                snd_segment.resendts = self.current.wrapping_add(snd_segment.rto).wrapping_add(rtomin);
+                snd_segment.resendts = self
+                    .current
+                    .wrapping_add(snd_segment.rto)
+                    .wrapping_add(rtomin);
             } else if timediff(self.current, snd_segment.resendts) >= 0 {
                 need_send = true;
                 snd_segment.xmit += 1;
@@ -1204,7 +1215,7 @@ impl<Output: Write> Kcp<Output> {
                 snd_segment.resendts = self.current.wrapping_add(snd_segment.rto);
                 lost = true;
             } else if snd_segment.fastack >= resent {
-                if snd_segment.xmit <= self.fastlimit || self.fastlimit <= 0 {
+                if snd_segment.xmit <= self.fastlimit || self.fastlimit == 0 {
                     need_send = true;
                     snd_segment.xmit += 1;
                     snd_segment.fastack = 0;
@@ -1246,7 +1257,9 @@ impl<Output: Write> Kcp<Output> {
             if self.ssthresh < KCP_THRESH_MIN {
                 self.ssthresh = KCP_THRESH_MIN;
             }
-            self.cwnd = self.ssthresh.saturating_add(u16::try_from(resent).unwrap_or(u16::MAX));
+            self.cwnd = self
+                .ssthresh
+                .saturating_add(u16::try_from(resent).unwrap_or(u16::MAX));
             self.incr = self.cwnd as usize * self.mss;
         }
 
@@ -1416,7 +1429,7 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
         let resent = if self.fastresend > 0 {
             self.fastresend
         } else {
-            u32::max_value()
+            u32::MAX
         };
 
         let rtomin = if !self.nodelay { self.rx_rto >> 3 } else { 0 };
@@ -1431,7 +1444,10 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
                 need_send = true;
                 snd_segment.xmit += 1;
                 snd_segment.rto = self.rx_rto;
-                snd_segment.resendts = self.current.wrapping_add(snd_segment.rto).wrapping_add(rtomin);
+                snd_segment.resendts = self
+                    .current
+                    .wrapping_add(snd_segment.rto)
+                    .wrapping_add(rtomin);
             } else if timediff(self.current, snd_segment.resendts) >= 0 {
                 need_send = true;
                 snd_segment.xmit += 1;
@@ -1446,7 +1462,7 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
                 snd_segment.resendts = self.current.wrapping_add(snd_segment.rto);
                 lost = true;
             } else if snd_segment.fastack >= resent {
-                if snd_segment.xmit <= self.fastlimit || self.fastlimit <= 0 {
+                if snd_segment.xmit <= self.fastlimit || self.fastlimit == 0 {
                     need_send = true;
                     snd_segment.xmit += 1;
                     snd_segment.fastack = 0;
@@ -1488,7 +1504,9 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
             if self.ssthresh < KCP_THRESH_MIN {
                 self.ssthresh = KCP_THRESH_MIN;
             }
-            self.cwnd = self.ssthresh.saturating_add(u16::try_from(resent).unwrap_or(u16::MAX));
+            self.cwnd = self
+                .ssthresh
+                .saturating_add(u16::try_from(resent).unwrap_or(u16::MAX));
             self.incr = self.cwnd as usize * self.mss;
         }
 
