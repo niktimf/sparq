@@ -1,0 +1,92 @@
+use assert2::assert;
+use rstest::rstest;
+use sparq::{Error, Kcp};
+
+use crate::support::fragments::{payload, read_after_short_buffer};
+use crate::support::Outbox;
+
+// Размеры из сравнения реализаций KCP в docs/kcp-comparison.md.
+const MTU: usize = 256;
+const MSS: usize = 232;
+
+#[rstest]
+#[case::below_mss(MSS - 1, 1)]
+#[case::at_mss(MSS, 1)]
+#[case::above_mss(MSS + 1, 2)]
+fn messages_keep_their_boundaries_across_fragments(#[case] len: usize, #[case] fragments: usize) {
+    let out = Outbox::default();
+    let mut alice = Kcp::new(7, out.clone());
+    let mut bob = Kcp::new(7, Outbox::default());
+    alice.set_mtu(MTU).unwrap();
+    bob.set_mtu(MTU).unwrap();
+    alice.set_nodelay(true, 20, 0, true);
+    let message = payload(len);
+
+    assert!(alice.send(&message).unwrap() == len);
+    assert!(alice.wait_snd() == fragments);
+    assert!(alice.send(b"end").unwrap() == 3);
+    alice.update(0).unwrap();
+    for datagram in out.take() {
+        bob.input(&datagram).unwrap();
+    }
+
+    read_after_short_buffer(&mut bob, &message);
+    read_after_short_buffer(&mut bob, b"end");
+    assert!(let Err(Error::RecvQueueEmpty) = bob.recv(&mut [0; MTU]));
+}
+
+#[test]
+fn an_incomplete_message_waits_for_its_last_fragment() {
+    let out = Outbox::default();
+    let mut alice = Kcp::new(7, out.clone());
+    let mut bob = Kcp::new(7, Outbox::default());
+    alice.set_mtu(MTU).unwrap();
+    bob.set_mtu(MTU).unwrap();
+    alice.set_nodelay(true, 20, 0, true);
+    let message = payload(MSS + 1);
+    alice.send(&message).unwrap();
+    alice.update(0).unwrap();
+    let packets = out.take();
+    assert!(let [first, last] = packets.as_slice());
+
+    bob.input(first).unwrap();
+    assert!(let Err(Error::ExpectingFragment) = bob.peeksize());
+    assert!(let Err(Error::ExpectingFragment) = bob.recv(&mut [0; MTU]));
+
+    bob.input(last).unwrap();
+    read_after_short_buffer(&mut bob, &message);
+    assert!(let Err(Error::RecvQueueEmpty) = bob.recv(&mut [0; MTU]));
+}
+
+#[rstest]
+#[case::below_mss(MSS - 1, MTU)]
+#[case::at_mss(MSS, MTU)]
+#[case::above_mss(MSS + 1, MTU)]
+#[case::smaller_receiver_mtu(MSS, 128)]
+fn stream_bytes_can_be_read_before_the_next_segment_arrives(
+    #[case] len: usize,
+    #[case] receiver_mtu: usize,
+) {
+    let out = Outbox::default();
+    let mut alice = Kcp::new_stream(7, out.clone());
+    let mut bob = Kcp::new_stream(7, Outbox::default());
+    alice.set_mtu(MTU).unwrap();
+    bob.set_mtu(receiver_mtu).unwrap();
+    alice.set_nodelay(true, 20, 0, true);
+    let data = payload(len);
+    let stream = [data.as_slice(), b"end"].concat();
+
+    assert!(alice.send(&data).unwrap() == len);
+    assert!(alice.send(b"end").unwrap() == 3);
+    alice.update(0).unwrap();
+    let packets = out.take();
+    assert!(let [first, last] = packets.as_slice());
+
+    bob.input(first).unwrap();
+    read_after_short_buffer(&mut bob, &stream[..MSS]);
+    assert!(let Err(Error::RecvQueueEmpty) = bob.recv(&mut [0; MTU]));
+
+    bob.input(last).unwrap();
+    read_after_short_buffer(&mut bob, &stream[MSS..]);
+    assert!(let Err(Error::RecvQueueEmpty) = bob.recv(&mut [0; MTU]));
+}
