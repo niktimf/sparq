@@ -1,5 +1,10 @@
 pub(crate) mod delivery;
 pub(crate) mod fragments;
+pub(crate) mod limits;
+pub(crate) mod segment;
+pub(crate) mod timers;
+#[cfg(feature = "tokio")]
+pub(crate) mod writer;
 
 use std::cell::RefCell;
 use std::io::{self, Write};
@@ -35,5 +40,3 @@ pub(crate) fn session() -> (Kcp<Outbox>, Outbox) {
     let output = Outbox::default();
     (Kcp::new(7, output.clone()), output)
 }
-pub(crate) mod segment;
-pub(crate) mod timers;
