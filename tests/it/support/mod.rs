@@ -35,3 +35,5 @@ pub(crate) fn session() -> (Kcp<Outbox>, Outbox) {
     let output = Outbox::default();
     (Kcp::new(7, output.clone()), output)
 }
+pub(crate) mod segment;
+pub(crate) mod timers;

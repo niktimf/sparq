@@ -1556,3 +1556,6 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
