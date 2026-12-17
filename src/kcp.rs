@@ -875,23 +875,34 @@ impl<Output> Kcp<Output> {
         minimal
     }
 
-    /// Change MTU size, default is 1400
+    /// Change the maximum transmission unit in bytes (default 1400).
     ///
-    /// MTU = Maximum Transmission Unit
+    /// # Errors
+    /// Returns [`Error::InvalidMtu`] if the MTU is below 50 bytes, the payload
+    /// length exceeds `u32::MAX`, or the output buffer would exceed
+    /// `isize::MAX` bytes.
     pub fn set_mtu(&mut self, mtu: usize) -> KcpResult<()> {
         if mtu < 50 || mtu < KCP_OVERHEAD {
             debug!("set_mtu mtu={} invalid", mtu);
             return Err(Error::InvalidMtu(mtu));
         }
 
-        self.mtu = mtu;
-        self.mss = self.mtu - KCP_OVERHEAD;
+        let mss = mtu - KCP_OVERHEAD;
+        if u32::try_from(mss).is_err() {
+            return Err(Error::InvalidMtu(mtu));
+        }
 
-        let target_size = (mtu + KCP_OVERHEAD) * 3;
+        let target_size = mtu
+            .checked_add(KCP_OVERHEAD)
+            .and_then(|size| size.checked_mul(3))
+            .filter(|&size| isize::try_from(size).is_ok())
+            .ok_or(Error::InvalidMtu(mtu))?;
         if target_size > self.buf.capacity() {
             self.buf.reserve(target_size - self.buf.capacity());
         }
 
+        self.mtu = mtu;
+        self.mss = mss;
         Ok(())
     }
 

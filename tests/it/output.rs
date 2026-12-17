@@ -14,6 +14,9 @@ use crate::support::{session, Outbox};
 #[case::empty(0)]
 #[case::header_only(KCP_OVERHEAD)]
 #[case::below_minimum(49)]
+#[cfg_attr(target_pointer_width = "64", case::mss_exceeds_u32(KCP_OVERHEAD + (1usize << 32)))]
+#[cfg_attr(target_pointer_width = "32", case::buffer_exceeds_isize(1usize << 30))]
+#[case::unrepresentable_buffer(usize::MAX)]
 fn a_rejected_mtu_leaves_the_previous_limits_in_force(#[case] mtu: usize) {
     let (mut sut, _) = session();
     sut.set_mtu(256).unwrap();
