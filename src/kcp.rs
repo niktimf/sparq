@@ -1,6 +1,8 @@
 // cargo-playbook(file-size): copy of kcp 0.6.0, see third_party/README.md
 //! KCP
 
+mod flush;
+
 use std::cmp;
 use std::collections::VecDeque;
 use std::fmt::{self, Debug};
@@ -481,6 +483,11 @@ impl<Output> Kcp<Output> {
     ///
     /// Returns [`Error::UserBufTooBig`] if the write needs 128 or more new
     /// segments and no bytes were accepted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the session has no payload capacity. Use [`Kcp::new`]
+    /// or [`Kcp::new_stream`] to initialize the MTU.
     pub fn send(&mut self, mut buf: &[u8]) -> KcpResult<usize> {
         let mut sent_size = 0;
 
@@ -908,20 +915,28 @@ impl<Output> Kcp<Output> {
         }
     }
 
+    fn ack_segment(&self) -> KcpResult<KcpSegment> {
+        if !self.updated {
+            debug!("flush updated() must be called at least once");
+            return Err(Error::NeedUpdate);
+        }
+
+        let segment = KcpSegment {
+            conv: self.conv,
+            cmd: KCP_CMD_ACK,
+            wnd: self.wnd_unused(),
+            una: self.rcv_nxt,
+            ..Default::default()
+        };
+        Ok(segment)
+    }
+
     /// Determine when you should call `update`.
     /// Return when you should invoke `update` in millisec, if there is no `input`/`send` calling.
     /// You can call `update` in that time without calling it repeatly.
     pub fn check(&self, current: u32) -> u32 {
-        if !self.updated {
-            return 0;
-        }
-
-        let mut ts_flush = self.ts_flush;
+        let ts_flush = self.flush_deadline(current);
         let mut tm_packet = u32::MAX;
-
-        if timediff(current, ts_flush) >= 10000 || timediff(current, ts_flush) < -10000 {
-            ts_flush = current;
-        }
 
         if timediff(current, ts_flush) >= 0 {
             return 0;
@@ -1136,130 +1151,31 @@ impl<Output: Write> Kcp<Output> {
 
     /// Flush pending ACKs
     pub fn flush_ack(&mut self) -> KcpResult<()> {
-        if !self.updated {
-            debug!("flush updated() must be called at least once");
-            return Err(Error::NeedUpdate);
-        }
-
-        let mut segment = KcpSegment {
-            conv: self.conv,
-            cmd: KCP_CMD_ACK,
-            wnd: self.wnd_unused(),
-            una: self.rcv_nxt,
-            ..Default::default()
-        };
-
+        let mut segment = self.ack_segment()?;
         self._flush_ack(&mut segment)
     }
 
     /// Flush pending data in buffer.
     pub fn flush(&mut self) -> KcpResult<()> {
-        if !self.updated {
-            debug!("flush updated() must be called at least once");
-            return Err(Error::NeedUpdate);
-        }
-
-        let mut segment = KcpSegment {
-            conv: self.conv,
-            cmd: KCP_CMD_ACK,
-            wnd: self.wnd_unused(),
-            una: self.rcv_nxt,
-            ..Default::default()
-        };
-
+        let mut segment = self.ack_segment()?;
         self._flush_ack(&mut segment)?;
         self.probe_wnd_size();
         self.flush_probe_commands(&mut segment)?;
 
-        // println!("SNDBUF size {}", self.snd_buf.len());
-
-        // calculate window size
-        let mut cwnd = cmp::min(self.snd_wnd, self.rmt_wnd);
-        if !self.nocwnd {
-            cwnd = cmp::min(self.cwnd, cwnd);
-        }
-
-        // move data from snd_queue to snd_buf
-        while timediff(self.snd_nxt, self.snd_una.wrapping_add(cwnd as u32)) < 0 {
-            match self.snd_queue.pop_front() {
-                Some(mut new_segment) => {
-                    new_segment.conv = self.conv;
-                    new_segment.cmd = KCP_CMD_PUSH;
-                    new_segment.wnd = segment.wnd;
-                    new_segment.ts = self.current;
-                    new_segment.sn = self.snd_nxt;
-                    self.snd_nxt = self.snd_nxt.wrapping_add(1);
-                    new_segment.una = self.rcv_nxt;
-                    new_segment.resendts = self.current;
-                    new_segment.rto = self.rx_rto;
-                    new_segment.fastack = 0;
-                    new_segment.xmit = 0;
-                    self.snd_buf.push_back(new_segment);
-                }
-                None => break,
-            }
-        }
-
-        // calculate resent
-        let resent = if self.fastresend > 0 {
-            self.fastresend
-        } else {
-            u32::MAX
-        };
-
-        let first_resend_ts = self.first_resend_ts();
-
-        let mut lost = false;
-        let mut change = 0;
-
+        let mut batch = self.begin_send(segment.wnd);
         for snd_segment in &mut self.snd_buf {
-            let mut need_send = false;
-
-            if snd_segment.xmit == 0 {
-                need_send = true;
-                snd_segment.xmit += 1;
-                snd_segment.rto = self.rx_rto;
-                snd_segment.resendts = first_resend_ts;
-            } else if timediff(self.current, snd_segment.resendts) >= 0 {
-                need_send = true;
-                snd_segment.xmit += 1;
-                self.xmit = self.xmit.wrapping_add(1);
-                if !self.nodelay {
-                    snd_segment.rto += cmp::max(snd_segment.rto, self.rx_rto);
-                } else {
-                    let step = snd_segment.rto; // (kcp->nodelay < 2) ? ((IINT32)(segment->rto)) : kcp->rx_rto;
-                    snd_segment.rto += step / 2;
-                }
-                snd_segment.rto = cmp::min(snd_segment.rto, KCP_RTO_MAX);
-                snd_segment.resendts = self.current.wrapping_add(snd_segment.rto);
-                lost = true;
-            } else if snd_segment.fastack >= resent {
-                if snd_segment.xmit <= self.fastlimit || self.fastlimit == 0 {
-                    need_send = true;
-                    snd_segment.xmit += 1;
-                    snd_segment.fastack = 0;
-                    snd_segment.resendts = self.current.wrapping_add(snd_segment.rto);
-                    change += 1;
-                }
+            if !batch.prepare(snd_segment, &mut self.xmit) {
+                continue;
             }
 
-            if need_send {
-                snd_segment.ts = self.current;
-                snd_segment.wnd = segment.wnd;
-                snd_segment.una = self.rcv_nxt;
+            if self.buf.len() + snd_segment.encoded_len() > self.mtu {
+                self.output.write_all(&self.buf)?;
+                self.buf.clear();
+            }
 
-                let need = KCP_OVERHEAD as usize + snd_segment.data.len();
-
-                if self.buf.len() + need > self.mtu as usize {
-                    self.output.write_all(&self.buf)?;
-                    self.buf.clear();
-                }
-
-                snd_segment.encode(&mut self.buf);
-
-                if snd_segment.xmit >= self.dead_link {
-                    self.state = -1; // (IUINT32)-1
-                }
+            snd_segment.encode(&mut self.buf);
+            if snd_segment.xmit >= self.dead_link {
+                self.state = -1;
             }
         }
 
@@ -1269,33 +1185,7 @@ impl<Output: Write> Kcp<Output> {
             self.buf.clear();
         }
 
-        // update ssthresh
-        if change > 0 {
-            let inflight = self.snd_nxt.wrapping_sub(self.snd_una);
-            self.ssthresh = inflight as u16 / 2;
-            if self.ssthresh < KCP_THRESH_MIN {
-                self.ssthresh = KCP_THRESH_MIN;
-            }
-            self.cwnd = self
-                .ssthresh
-                .saturating_add(u16::try_from(resent).unwrap_or(u16::MAX));
-            self.incr = self.cwnd as usize * self.mss;
-        }
-
-        if lost {
-            self.ssthresh = cwnd / 2;
-            if self.ssthresh < KCP_THRESH_MIN {
-                self.ssthresh = KCP_THRESH_MIN;
-            }
-            self.cwnd = 1;
-            self.incr = self.mss;
-        }
-
-        if self.cwnd < 1 {
-            self.cwnd = 1;
-            self.incr = self.mss;
-        }
-
+        self.finish_send(batch);
         Ok(())
     }
 
@@ -1303,25 +1193,7 @@ impl<Output: Write> Kcp<Output> {
     ///
     /// Or you can ask `check` when to call this again.
     pub fn update(&mut self, current: u32) -> KcpResult<()> {
-        self.current = current;
-
-        if !self.updated {
-            self.updated = true;
-            self.ts_flush = self.current;
-        }
-
-        let mut slap = timediff(self.current, self.ts_flush);
-
-        if slap >= 10000 || slap < -10000 {
-            self.ts_flush = self.current;
-            slap = 0;
-        }
-
-        if slap >= 0 {
-            self.ts_flush = self.ts_flush.wrapping_add(self.interval);
-            if timediff(self.current, self.ts_flush) >= 0 {
-                self.ts_flush = self.current.wrapping_add(self.interval);
-            }
+        if self.advance_clock(current) {
             self.flush()?;
         }
 
@@ -1380,130 +1252,31 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
 
     /// Flush pending ACKs
     pub async fn async_flush_ack(&mut self) -> KcpResult<()> {
-        if !self.updated {
-            debug!("flush updated() must be called at least once");
-            return Err(Error::NeedUpdate);
-        }
-
-        let mut segment = KcpSegment {
-            conv: self.conv,
-            cmd: KCP_CMD_ACK,
-            wnd: self.wnd_unused(),
-            una: self.rcv_nxt,
-            ..Default::default()
-        };
-
+        let mut segment = self.ack_segment()?;
         self._async_flush_ack(&mut segment).await
     }
 
     /// Flush pending data in buffer.
     pub async fn async_flush(&mut self) -> KcpResult<()> {
-        if !self.updated {
-            debug!("flush updated() must be called at least once");
-            return Err(Error::NeedUpdate);
-        }
-
-        let mut segment = KcpSegment {
-            conv: self.conv,
-            cmd: KCP_CMD_ACK,
-            wnd: self.wnd_unused(),
-            una: self.rcv_nxt,
-            ..Default::default()
-        };
-
+        let mut segment = self.ack_segment()?;
         self._async_flush_ack(&mut segment).await?;
         self.probe_wnd_size();
         self.async_flush_probe_commands(&mut segment).await?;
 
-        // println!("SNDBUF size {}", self.snd_buf.len());
-
-        // calculate window size
-        let mut cwnd = cmp::min(self.snd_wnd, self.rmt_wnd);
-        if !self.nocwnd {
-            cwnd = cmp::min(self.cwnd, cwnd);
-        }
-
-        // move data from snd_queue to snd_buf
-        while timediff(self.snd_nxt, self.snd_una.wrapping_add(cwnd as u32)) < 0 {
-            match self.snd_queue.pop_front() {
-                Some(mut new_segment) => {
-                    new_segment.conv = self.conv;
-                    new_segment.cmd = KCP_CMD_PUSH;
-                    new_segment.wnd = segment.wnd;
-                    new_segment.ts = self.current;
-                    new_segment.sn = self.snd_nxt;
-                    self.snd_nxt = self.snd_nxt.wrapping_add(1);
-                    new_segment.una = self.rcv_nxt;
-                    new_segment.resendts = self.current;
-                    new_segment.rto = self.rx_rto;
-                    new_segment.fastack = 0;
-                    new_segment.xmit = 0;
-                    self.snd_buf.push_back(new_segment);
-                }
-                None => break,
-            }
-        }
-
-        // calculate resent
-        let resent = if self.fastresend > 0 {
-            self.fastresend
-        } else {
-            u32::MAX
-        };
-
-        let first_resend_ts = self.first_resend_ts();
-
-        let mut lost = false;
-        let mut change = 0;
-
+        let mut batch = self.begin_send(segment.wnd);
         for snd_segment in &mut self.snd_buf {
-            let mut need_send = false;
-
-            if snd_segment.xmit == 0 {
-                need_send = true;
-                snd_segment.xmit += 1;
-                snd_segment.rto = self.rx_rto;
-                snd_segment.resendts = first_resend_ts;
-            } else if timediff(self.current, snd_segment.resendts) >= 0 {
-                need_send = true;
-                snd_segment.xmit += 1;
-                self.xmit = self.xmit.wrapping_add(1);
-                if !self.nodelay {
-                    snd_segment.rto += cmp::max(snd_segment.rto, self.rx_rto);
-                } else {
-                    let step = snd_segment.rto; // (kcp->nodelay < 2) ? ((IINT32)(segment->rto)) : kcp->rx_rto;
-                    snd_segment.rto += step / 2;
-                }
-                snd_segment.rto = cmp::min(snd_segment.rto, KCP_RTO_MAX);
-                snd_segment.resendts = self.current.wrapping_add(snd_segment.rto);
-                lost = true;
-            } else if snd_segment.fastack >= resent {
-                if snd_segment.xmit <= self.fastlimit || self.fastlimit == 0 {
-                    need_send = true;
-                    snd_segment.xmit += 1;
-                    snd_segment.fastack = 0;
-                    snd_segment.resendts = self.current.wrapping_add(snd_segment.rto);
-                    change += 1;
-                }
+            if !batch.prepare(snd_segment, &mut self.xmit) {
+                continue;
             }
 
-            if need_send {
-                snd_segment.ts = self.current;
-                snd_segment.wnd = segment.wnd;
-                snd_segment.una = self.rcv_nxt;
+            if self.buf.len() + snd_segment.encoded_len() > self.mtu {
+                self.output.write_all(&self.buf).await?;
+                self.buf.clear();
+            }
 
-                let need = KCP_OVERHEAD as usize + snd_segment.data.len();
-
-                if self.buf.len() + need > self.mtu as usize {
-                    self.output.write_all(&self.buf).await?;
-                    self.buf.clear();
-                }
-
-                snd_segment.encode(&mut self.buf);
-
-                if snd_segment.xmit >= self.dead_link {
-                    self.state = -1; // (IUINT32)-1
-                }
+            snd_segment.encode(&mut self.buf);
+            if snd_segment.xmit >= self.dead_link {
+                self.state = -1;
             }
         }
 
@@ -1513,33 +1286,7 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
             self.buf.clear();
         }
 
-        // update ssthresh
-        if change > 0 {
-            let inflight = self.snd_nxt.wrapping_sub(self.snd_una);
-            self.ssthresh = inflight as u16 / 2;
-            if self.ssthresh < KCP_THRESH_MIN {
-                self.ssthresh = KCP_THRESH_MIN;
-            }
-            self.cwnd = self
-                .ssthresh
-                .saturating_add(u16::try_from(resent).unwrap_or(u16::MAX));
-            self.incr = self.cwnd as usize * self.mss;
-        }
-
-        if lost {
-            self.ssthresh = cwnd / 2;
-            if self.ssthresh < KCP_THRESH_MIN {
-                self.ssthresh = KCP_THRESH_MIN;
-            }
-            self.cwnd = 1;
-            self.incr = self.mss;
-        }
-
-        if self.cwnd < 1 {
-            self.cwnd = 1;
-            self.incr = self.mss;
-        }
-
+        self.finish_send(batch);
         Ok(())
     }
 
@@ -1547,25 +1294,7 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
     ///
     /// Or you can ask `check` when to call this again.
     pub async fn async_update(&mut self, current: u32) -> KcpResult<()> {
-        self.current = current;
-
-        if !self.updated {
-            self.updated = true;
-            self.ts_flush = self.current;
-        }
-
-        let mut slap = timediff(self.current, self.ts_flush);
-
-        if slap >= 10000 || slap < -10000 {
-            self.ts_flush = self.current;
-            slap = 0;
-        }
-
-        if slap >= 0 {
-            self.ts_flush = self.ts_flush.wrapping_add(self.interval);
-            if timediff(self.current, self.ts_flush) >= 0 {
-                self.ts_flush = self.current.wrapping_add(self.interval);
-            }
+        if self.advance_clock(current) {
             self.async_flush().await?;
         }
 
