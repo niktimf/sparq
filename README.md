@@ -25,7 +25,8 @@ sparq = { git = "https://github.com/niktimf/sparq", features = ["fastack-conserv
 - Вызывайте `update` с текущим временем в миллисекундах. Метод
   `check` возвращает задержку до следующего вызова в миллисекундах.
 
-[Пример с двумя сессиями](tests/kcp.rs) моделирует задержки и потери.
+[Тесты доставки](tests/it/delivery.rs) показывают обмен между двумя
+сессиями. Время и порядок доставки задаёт сам тест.
 
 ## Возможности сборки
 
@@ -37,9 +38,12 @@ sparq = { git = "https://github.com/niktimf/sparq", features = ["fastack-conserv
 
 ## Проверка
 
+Скрипт проверяет форматирование, запускает Clippy и тесты во всех
+четырёх сочетаниях фич. Отдельно запустить тесты доставки можно
+командой `cargo test --locked --test it delivery::`.
+
 ```sh
-cargo test --locked
-cargo test --locked --all-features
+sh ci/check.sh
 ```
 
 ## Лицензия
