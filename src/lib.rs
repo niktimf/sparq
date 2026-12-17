@@ -2,10 +2,6 @@
 //!
 //! A Fast and Reliable ARQ Protocol
 
-extern crate bytes;
-#[macro_use]
-extern crate log;
-
 mod error;
 mod kcp;
 
@@ -16,7 +12,7 @@ pub mod prelude {
 
 pub use error::Error;
 pub use kcp::Kcp;
-pub use sparq_wire::{get_conv, get_sn, set_conv, KCP_OVERHEAD};
+pub use sparq_core::wire::{get_conv, get_sn, set_conv, KCP_OVERHEAD};
 
 /// KCP result
 pub type KcpResult<T> = Result<T, Error>;

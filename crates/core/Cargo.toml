@@ -1,0 +1,20 @@
+[package]
+name = "sparq-core"
+version.workspace = true
+description = "Transport-independent KCP session and retransmission logic for sparq"
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[features]
+fastack-conserve = []
+
+[dependencies]
+sparq-wire = { path = "../wire", version = "0.6.0" }
+bytes.workspace = true
+log.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+assert2.workspace = true

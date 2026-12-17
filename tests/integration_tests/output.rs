@@ -6,9 +6,24 @@ use sparq::{get_sn, Error, Kcp, KCP_OVERHEAD};
 
 use crate::support::delivery::{expect_empty, expect_message, one_packet};
 use crate::support::fragments::payload;
-use crate::support::segment::{numbers, PUSH};
+use crate::support::segment::{numbers, Segment, PUSH};
 use crate::support::timers::stream;
 use crate::support::{session, Outbox};
+
+#[test]
+fn the_default_session_queues_separate_messages_on_conversation_zero() {
+    let mut sut = Kcp::<Outbox>::default();
+
+    sut.send(b"A").unwrap();
+    sut.send(b"B").unwrap();
+
+    check!(sut.conv() == 0);
+    check!(!sut.is_stream());
+    check!(sut.wait_snd() == 2);
+    check!(sut.mtu() == 1400);
+    check!(sut.snd_wnd() == 32);
+    check!(sut.rcv_wnd() == 128);
+}
 
 #[rstest]
 #[case::empty(0)]
@@ -44,6 +59,49 @@ fn a_small_mtu_splits_off_the_first_byte_beyond_the_limit(#[case] mtu: usize, #[
     assert!(let [first, second] = packets.as_slice());
     check!(first.len() == mtu);
     check!(&second[KCP_OVERHEAD..] == [1]);
+}
+
+#[test]
+fn shrinking_the_mtu_keeps_an_oversized_queued_segment_intact() {
+    let (mut sut, out) = stream(true);
+    let data = payload(27);
+    sut.send(&data).unwrap();
+
+    sut.set_mtu(50).unwrap();
+    sut.send(b"B").unwrap();
+    sut.update(0).unwrap();
+
+    let first = Segment::push(0, &data).encode();
+    let second = Segment::push(1, b"B").encode();
+    assert!(out.take() == [first, second]);
+}
+
+fn two_batches_of_acks() -> (Kcp<Outbox>, Outbox) {
+    let (mut sut, out) = stream(true);
+    sut.set_mtu(3 * KCP_OVERHEAD).unwrap();
+    sut.update(0).unwrap();
+    // Пропуск сегмента 0 сохраняет исходные окно и una.
+    for sn in 1..=6 {
+        sut.input(&Segment::push(sn, b"A").encode()).unwrap();
+    }
+    (sut, out)
+}
+
+fn ack_batch(numbers: [u32; 3]) -> Vec<u8> {
+    numbers.map(|sn| Segment::ack(sn, 0).encode()).concat()
+}
+
+#[test]
+fn the_last_full_ack_batch_survives_an_early_update_until_a_full_flush() {
+    let (mut sut, out) = two_batches_of_acks();
+
+    sut.flush_ack().unwrap();
+    assert!(out.take() == [ack_batch([1, 2, 3])]);
+    sut.update(19).unwrap();
+    assert!(out.is_empty());
+    sut.flush().unwrap();
+
+    assert!(out.take() == [ack_batch([4, 5, 6])]);
 }
 
 #[test]
@@ -159,11 +217,65 @@ mod asynchronous {
     use sparq::{get_sn, Error, Kcp, KCP_OVERHEAD};
     use tokio::io::{duplex, AsyncReadExt};
 
+    use super::{ack_batch, two_batches_of_acks};
     use crate::support::delivery::{expect_message, one_packet};
-    use crate::support::segment::PUSH;
+    use crate::support::segment::{Segment, PUSH};
     use crate::support::session;
     use crate::support::timers::stream;
     use crate::support::writer::ready;
+
+    #[test]
+    fn the_last_full_ack_batch_survives_an_early_update_until_a_full_flush() {
+        let (mut sut, out) = two_batches_of_acks();
+
+        ready(sut.async_flush_ack()).unwrap();
+        assert!(out.take() == [ack_batch([1, 2, 3])]);
+        ready(sut.async_update(19)).unwrap();
+        assert!(out.is_empty());
+        ready(sut.async_flush()).unwrap();
+
+        assert!(out.take() == [ack_batch([4, 5, 6])]);
+    }
+
+    #[test]
+    fn cancelling_the_second_write_repeats_it_and_leaves_the_third_to_its_timer() {
+        // В канал входят первая датаграмма и половина второй.
+        let (writer, mut reader) = duplex(75);
+        let mut sut = Kcp::new(7, writer);
+        sut.set_nodelay(true, 20, 0, true);
+        sut.set_wndsize(1024, 1024);
+        sut.set_mtu(50).unwrap();
+        for byte in *b"ABC" {
+            sut.send(&[byte; 26]).unwrap();
+        }
+        sut.send(b"D").unwrap();
+        let first = Segment::push(0, &[b'A'; 26]).encode();
+        let second = Segment::push(1, &[b'B'; 26]).encode();
+        let fourth = Segment::push(3, b"D").encode();
+
+        {
+            let update = pin!(sut.async_update(0));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(let Poll::Pending = update.poll(&mut cx));
+        }
+        let mut bytes = vec![0; 75];
+        ready(reader.read_exact(&mut bytes)).unwrap();
+        assert!(bytes == [first.as_slice(), &second[..25]].concat());
+
+        ready(sut.async_flush()).unwrap();
+        ready(reader.read_exact(&mut bytes)).unwrap();
+        assert!(bytes == [second, fourth].concat());
+
+        for sn in [0, 1, 3] {
+            sut.input(&Segment::ack(sn, 0).encode()).unwrap();
+        }
+        ready(sut.async_update(200)).unwrap();
+        drop(sut);
+        let mut retry = Vec::new();
+        ready(reader.read_to_end(&mut retry)).unwrap();
+        assert!(get_sn(&retry) == 2);
+        assert!(&retry[KCP_OVERHEAD..] == [b'C'; 26]);
+    }
 
     #[test]
     fn a_closed_output_reports_the_original_write_error() {

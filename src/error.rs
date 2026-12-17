@@ -1,6 +1,8 @@
 use std::error::Error as StdError;
 use std::io::{self, ErrorKind};
 
+use sparq_core::{wire, Error as CoreError};
+
 /// KCP protocol errors
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -32,23 +34,36 @@ pub enum Error {
     UserBufTooSmall,
 }
 
-impl From<sparq_wire::DecodeError> for Error {
-    fn from(error: sparq_wire::DecodeError) -> Self {
-        use sparq_wire::DecodeError;
-
+impl From<CoreError> for Error {
+    fn from(error: CoreError) -> Self {
         match error {
-            DecodeError::InvalidSegmentSize(size) => Self::InvalidSegmentSize(size),
-            DecodeError::InvalidSegmentDataSize(expected, actual) => {
+            CoreError::ConvInconsistent(expected, actual) => {
+                Self::ConvInconsistent(expected, actual)
+            }
+            CoreError::InvalidMtu(mtu) => Self::InvalidMtu(mtu),
+            CoreError::InvalidSegmentSize(size) => Self::InvalidSegmentSize(size),
+            CoreError::InvalidSegmentDataSize(expected, actual) => {
                 Self::InvalidSegmentDataSize(expected, actual)
             }
-            DecodeError::UnsupportedCmd(cmd) => Self::UnsupportedCmd(cmd),
+            CoreError::NeedUpdate => Self::NeedUpdate,
+            CoreError::RecvQueueEmpty => Self::RecvQueueEmpty,
+            CoreError::ExpectingFragment => Self::ExpectingFragment,
+            CoreError::UnsupportedCmd(cmd) => Self::UnsupportedCmd(cmd),
+            CoreError::UserBufTooBig => Self::UserBufTooBig,
+            CoreError::UserBufTooSmall => Self::UserBufTooSmall,
         }
     }
 }
 
-impl From<sparq_wire::EncodeError> for Error {
-    fn from(_: sparq_wire::EncodeError) -> Self {
-        Self::UserBufTooBig
+impl From<wire::DecodeError> for Error {
+    fn from(error: wire::DecodeError) -> Self {
+        CoreError::from(error).into()
+    }
+}
+
+impl From<wire::EncodeError> for Error {
+    fn from(error: wire::EncodeError) -> Self {
+        CoreError::from(error).into()
     }
 }
 

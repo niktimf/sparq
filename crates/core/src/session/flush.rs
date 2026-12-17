@@ -1,7 +1,8 @@
-use super::{timediff, Kcp, KcpSegment, KCP_RTO_MAX, KCP_THRESH_MIN};
+use super::{timediff, KcpSegment, Session, KCP_RTO_MAX, KCP_THRESH_MIN};
 
 // Each segment is prepared only when the writer reaches it. An I/O error
 // must leave later segments pending and skip the congestion window update.
+#[derive(Debug)]
 pub(super) struct SendBatch {
     current: u32,
     wnd: u16,
@@ -51,7 +52,7 @@ impl SendBatch {
     }
 }
 
-impl<Output> Kcp<Output> {
+impl Session {
     pub(super) fn flush_deadline(&self, current: u32) -> u32 {
         // KCP resets the schedule after a clock jump of about ten seconds.
         const CLOCK_JUMP_MS: i32 = 10_000;

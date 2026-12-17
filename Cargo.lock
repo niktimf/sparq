@@ -382,9 +382,21 @@ dependencies = [
  "log",
  "proptest",
  "rstest",
- "sparq-wire",
+ "sparq-core",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "sparq-core"
+version = "0.6.0"
+dependencies = [
+ "assert2",
+ "bytes",
+ "log",
+ "rstest",
+ "sparq-wire",
+ "thiserror",
 ]
 
 [[package]]

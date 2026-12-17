@@ -4,10 +4,10 @@ set -eu
 cd "$(dirname "$0")/.."
 cargo fmt --all --check
 
-wire_deps=$(cargo tree --locked -p sparq-wire --all-features \
+core_deps=$(cargo tree --locked -p sparq-core -p sparq-wire --all-features \
     --edges normal --prefix none --color never)
-if printf '%s\n' "$wire_deps" | grep -q '^tokio v'; then
-    echo 'sparq-wire должен собираться без Tokio' >&2
+if printf '%s\n' "$core_deps" | grep -q '^tokio v'; then
+    echo 'sparq-core и sparq-wire должны собираться без Tokio' >&2
     exit 1
 fi
 
@@ -17,6 +17,6 @@ check_features() {
 }
 
 check_features --no-default-features
-check_features --features fastack-conserve
+check_features --features sparq/fastack-conserve
 check_features --features tokio
 check_features --all-features
