@@ -1,21 +1,24 @@
 # Что проверяют тесты sparq и с чего начать
 
 Аудит 16.12.2026, версия `b26c717`. В исходных тестах отправитель
-принимал собственные сообщения. В [новых тестах](../tests/it/delivery.rs)
+принимал собственные сообщения.
+В [новых тестах](../tests/integration_tests/delivery.rs)
 получатель проверяет запрос и отправляет отличающийся ответ.
 
 ## Что проверяется с 17.12.2026
 
-- [Доставка](../tests/it/delivery.rs) и
-  [фрагментация](../tests/it/fragmentation.rs).
-- [Таймеры](../tests/it/timing.rs), [окна](../tests/it/window.rs),
-  [быстрый повтор](../tests/it/fast_resend.rs) и
-  [обработка входных данных](../tests/it/input.rs).
+- [Доставка](../tests/integration_tests/delivery.rs) и
+  [фрагментация](../tests/integration_tests/fragmentation.rs).
+- [Таймеры](../tests/integration_tests/timing.rs),
+  [окна](../tests/integration_tests/window.rs),
+  [быстрый повтор](../tests/integration_tests/fast_resend.rs) и
+  [обработка входных данных](../tests/integration_tests/input.rs).
 - [Переход номеров через ноль](../src/kcp/tests.rs) на четырёх
   сегментах. Проверяются точные номера повторно отправленных данных.
-- [Совместимость](../tests/it/interop.rs) с пакетами двух других ядер.
-- [Границы записи](../tests/it/limits.rs), [MTU, ошибки записи и
-  асинхронный вывод](../tests/it/output.rs).
+- [Совместимость](../tests/integration_tests/interop.rs) с пакетами
+  двух других ядер.
+- [Границы записи](../tests/integration_tests/limits.rs), [MTU, ошибки записи и
+  асинхронный вывод](../tests/integration_tests/output.rs).
 
 Далее приведены исходные наблюдения и план на момент аудита.
 
@@ -153,7 +156,8 @@ ACK до 20 000 мс, пропустить все повторы A. Достав
 
 ## Как организовать файлы
 
-Один интеграционный тестовый бинарник с точкой входа `tests/it/main.rs`.
+Точка входа интеграционных тестов находится в
+`tests/integration_tests/main.rs`.
 В `delivery.rs`, `timing.rs` и следующих тематических модулях оставить
 сценарии. В `support/` вынести сбор датаграмм и фабрики пакетов по мере
 появления повторов. Общие настройки не должны скрывать условия теста.
