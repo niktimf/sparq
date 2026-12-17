@@ -32,6 +32,26 @@ pub enum Error {
     UserBufTooSmall,
 }
 
+impl From<sparq_wire::DecodeError> for Error {
+    fn from(error: sparq_wire::DecodeError) -> Self {
+        use sparq_wire::DecodeError;
+
+        match error {
+            DecodeError::InvalidSegmentSize(size) => Self::InvalidSegmentSize(size),
+            DecodeError::InvalidSegmentDataSize(expected, actual) => {
+                Self::InvalidSegmentDataSize(expected, actual)
+            }
+            DecodeError::UnsupportedCmd(cmd) => Self::UnsupportedCmd(cmd),
+        }
+    }
+}
+
+impl From<sparq_wire::EncodeError> for Error {
+    fn from(_: sparq_wire::EncodeError) -> Self {
+        Self::UserBufTooBig
+    }
+}
+
 fn make_io_error<T>(kind: ErrorKind, msg: T) -> io::Error
 where
     T: Into<Box<dyn StdError + Send + Sync>>,

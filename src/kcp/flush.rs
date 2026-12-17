@@ -1,4 +1,4 @@
-use super::{timediff, Kcp, KcpSegment, KCP_CMD_PUSH, KCP_RTO_MAX, KCP_THRESH_MIN};
+use super::{timediff, Kcp, KcpSegment, KCP_RTO_MAX, KCP_THRESH_MIN};
 
 // Each segment is prepared only when the writer reaches it. An I/O error
 // must leave later segments pending and skip the congestion window update.
@@ -44,9 +44,9 @@ impl SendBatch {
             return false;
         }
 
-        segment.ts = self.current;
-        segment.wnd = self.wnd;
-        segment.una = self.una;
+        segment.header.ts = self.current;
+        segment.header.wnd = self.wnd;
+        segment.header.una = self.una;
         true
     }
 }
@@ -89,13 +89,12 @@ impl<Output> Kcp<Output> {
             let Some(mut segment) = self.snd_queue.pop_front() else {
                 break;
             };
-            segment.conv = self.conv;
-            segment.cmd = KCP_CMD_PUSH;
-            segment.wnd = wnd;
-            segment.ts = self.current;
-            segment.sn = self.snd_nxt;
+            segment.header.conv = self.conv;
+            segment.header.wnd = wnd;
+            segment.header.ts = self.current;
+            segment.header.sn = self.snd_nxt;
             self.snd_nxt = self.snd_nxt.wrapping_add(1);
-            segment.una = self.rcv_nxt;
+            segment.header.una = self.rcv_nxt;
             segment.resendts = self.current;
             segment.rto = self.rx_rto;
             segment.fastack = 0;

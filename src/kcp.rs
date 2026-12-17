@@ -12,7 +12,8 @@ use std::pin::Pin;
 #[cfg(feature = "tokio")]
 use std::task::{Context, Poll};
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::BytesMut;
+use sparq_wire::{decode, get_conv, Command, Header, Segment, KCP_OVERHEAD};
 #[cfg(feature = "tokio")]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -24,13 +25,8 @@ const KCP_RTO_MIN: u32 = 100; // normal min rto
 const KCP_RTO_DEF: u32 = 200;
 const KCP_RTO_MAX: u32 = 60000;
 
-const KCP_CMD_PUSH: u8 = 81; // cmd: push data
-const KCP_CMD_ACK: u8 = 82; // cmd: ack
-const KCP_CMD_WASK: u8 = 83; // cmd: window probe (ask)
-const KCP_CMD_WINS: u8 = 84; // cmd: window size (tell)
-
-const KCP_ASK_SEND: u32 = 1; // need to send IKCP_CMD_WASK
-const KCP_ASK_TELL: u32 = 2; // need to send IKCP_CMD_WINS
+const KCP_ASK_SEND: u32 = 1; // need to send WASK
+const KCP_ASK_TELL: u32 = 2; // need to send WINS
 
 const KCP_WND_SND: u16 = 32;
 const KCP_WND_RCV: u16 = 128; // must >= max fragment size
@@ -39,8 +35,6 @@ const KCP_MTU_DEF: usize = 1400;
 // const KCP_ACK_FAST: u32 = 3;
 
 const KCP_INTERVAL: u32 = 100;
-/// KCP Header size
-pub const KCP_OVERHEAD: usize = 24;
 const KCP_DEADLINK: u32 = 20;
 
 const KCP_THRESH_INIT: u16 = 2;
@@ -49,24 +43,6 @@ const KCP_THRESH_MIN: u16 = 2;
 const KCP_PROBE_INIT: u32 = 7000; // 7 secs to probe window size
 const KCP_PROBE_LIMIT: u32 = 120000; // up to 120 secs to probe window
 const KCP_FASTACK_LIMIT: u32 = 5; // max times to trigger fastack
-
-/// Read `conv` from raw buffer
-pub fn get_conv(mut buf: &[u8]) -> u32 {
-    assert!(buf.len() >= KCP_OVERHEAD);
-    buf.get_u32_le()
-}
-
-/// Set `conv` to raw buffer
-pub fn set_conv(mut buf: &mut [u8], conv: u32) {
-    assert!(buf.len() >= KCP_OVERHEAD);
-    buf.put_u32_le(conv)
-}
-
-/// Get `sn` from raw buffer
-pub fn get_sn(buf: &[u8]) -> u32 {
-    assert!(buf.len() >= KCP_OVERHEAD);
-    (&buf[12..]).get_u32_le()
-}
 
 #[inline]
 fn bound(lower: u32, v: u32, upper: u32) -> u32 {
@@ -78,15 +54,9 @@ fn timediff(later: u32, earlier: u32) -> i32 {
     later.wrapping_sub(earlier) as i32
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Clone, Debug)]
 struct KcpSegment {
-    conv: u32,
-    cmd: u8,
-    frg: u8,
-    wnd: u16,
-    ts: u32,
-    sn: u32,
-    una: u32,
+    header: Header,
     resendts: u32,
     rto: u32,
     fastack: u32,
@@ -95,15 +65,9 @@ struct KcpSegment {
 }
 
 impl KcpSegment {
-    fn new_with_data(data: BytesMut) -> Self {
-        KcpSegment {
-            conv: 0,
-            cmd: 0,
-            frg: 0,
-            wnd: 0,
-            ts: 0,
-            sn: 0,
-            una: 0,
+    fn new(header: Header, data: BytesMut) -> Self {
+        Self {
+            header,
             resendts: 0,
             rto: 0,
             fastack: 0,
@@ -112,29 +76,11 @@ impl KcpSegment {
         }
     }
 
-    fn encode(&self, buf: &mut BytesMut) {
-        if buf.remaining_mut() < self.encoded_len() {
-            panic!(
-                "REMAIN {} encoded {} {:?}",
-                buf.remaining_mut(),
-                self.encoded_len(),
-                self
-            );
+    fn as_segment(&self) -> Segment<'_> {
+        Segment {
+            header: self.header,
+            payload: &self.data,
         }
-
-        buf.put_u32_le(self.conv);
-        buf.put_u8(self.cmd);
-        buf.put_u8(self.frg);
-        buf.put_u16_le(self.wnd);
-        buf.put_u32_le(self.ts);
-        buf.put_u32_le(self.sn);
-        buf.put_u32_le(self.una);
-        buf.put_u32_le(self.data.len() as u32);
-        buf.put_slice(&self.data);
-    }
-
-    fn encoded_len(&self) -> usize {
-        KCP_OVERHEAD + self.data.len()
     }
 }
 
@@ -395,7 +341,7 @@ impl<Output> Kcp<Output> {
             let nrcv_que = self.rcv_queue.len();
             {
                 let seg = self.rcv_buf.front().unwrap();
-                if seg.sn == self.rcv_nxt && nrcv_que < self.rcv_wnd as usize {
+                if seg.header.sn == self.rcv_nxt && nrcv_que < self.rcv_wnd as usize {
                     self.rcv_nxt = self.rcv_nxt.wrapping_add(1);
                 } else {
                     break;
@@ -427,9 +373,9 @@ impl<Output> Kcp<Output> {
         while let Some(seg) = self.rcv_queue.pop_front() {
             Write::write_all(&mut cur, &seg.data)?;
 
-            trace!("recv sn={}", seg.sn);
+            trace!("recv sn={}", seg.header.sn);
 
-            if seg.frg == 0 {
+            if seg.header.frg == 0 {
                 break;
             }
         }
@@ -439,7 +385,7 @@ impl<Output> Kcp<Output> {
 
         // fast recover
         if self.rcv_queue.len() < self.rcv_wnd as usize && recover {
-            // ready to send back IKCP_CMD_WINS in ikcp_flush
+            // ready to send back WINS in ikcp_flush
             // tell remote my window size
             self.probe |= KCP_ASK_TELL;
         }
@@ -451,11 +397,11 @@ impl<Output> Kcp<Output> {
     pub fn peeksize(&self) -> KcpResult<usize> {
         match self.rcv_queue.front() {
             Some(segment) => {
-                if segment.frg == 0 {
+                if segment.header.frg == 0 {
                     return Ok(segment.data.len());
                 }
 
-                if self.rcv_queue.len() < segment.frg as usize + 1 {
+                if self.rcv_queue.len() < segment.header.frg as usize + 1 {
                     return Err(Error::ExpectingFragment);
                 }
 
@@ -463,7 +409,7 @@ impl<Output> Kcp<Output> {
 
                 for segment in &self.rcv_queue {
                     len += segment.data.len();
-                    if segment.frg == 0 {
+                    if segment.header.frg == 0 {
                         break;
                     }
                 }
@@ -512,7 +458,7 @@ impl<Output> Kcp<Output> {
                     old.data.extend_from_slice(lf);
                     buf = rt;
 
-                    old.frg = 0;
+                    old.header.frg = 0;
                     sent_size += extend;
                 }
             }
@@ -543,16 +489,22 @@ impl<Output> Kcp<Output> {
 
             let (lf, rt) = buf.split_at(size);
 
-            let mut new_segment = KcpSegment::new_with_data(lf.into());
             buf = rt;
-
-            new_segment.frg = if self.stream {
+            let frg = if self.stream {
                 0
             } else {
                 (count - i - 1) as u8
             };
-
-            self.snd_queue.push_back(new_segment);
+            let header = Header {
+                conv: self.conv,
+                cmd: Command::Push,
+                frg,
+                wnd: 0,
+                ts: 0,
+                sn: 0,
+                una: 0,
+            };
+            self.snd_queue.push_back(KcpSegment::new(header, lf.into()));
             sent_size += size;
         }
 
@@ -592,7 +544,7 @@ impl<Output> Kcp<Output> {
     #[inline]
     fn shrink_buf(&mut self) {
         self.snd_una = match self.snd_buf.front() {
-            Some(seg) => seg.sn,
+            Some(seg) => seg.header.sn,
             None => self.snd_nxt,
         };
     }
@@ -605,8 +557,8 @@ impl<Output> Kcp<Output> {
         let acked = self
             .snd_buf
             .iter()
-            .take_while(|seg| timediff(sn, seg.sn) >= 0)
-            .position(|seg| seg.sn == sn);
+            .take_while(|seg| timediff(sn, seg.header.sn) >= 0)
+            .position(|seg| seg.header.sn == sn);
         if let Some(i) = acked {
             self.snd_buf.remove(i);
         }
@@ -614,7 +566,7 @@ impl<Output> Kcp<Output> {
 
     fn parse_una(&mut self, una: u32) {
         while let Some(seg) = self.snd_buf.front() {
-            if timediff(una, seg.sn) > 0 {
+            if timediff(una, seg.header.sn) > 0 {
                 self.snd_buf.pop_front();
             } else {
                 break;
@@ -628,15 +580,15 @@ impl<Output> Kcp<Output> {
         }
 
         for seg in &mut self.snd_buf {
-            if timediff(sn, seg.sn) < 0 {
+            if timediff(sn, seg.header.sn) < 0 {
                 break;
-            } else if sn != seg.sn {
+            } else if sn != seg.header.sn {
                 #[cfg(not(feature = "fastack-conserve"))]
                 {
                     seg.fastack = seg.fastack.wrapping_add(1);
                 }
                 #[cfg(feature = "fastack-conserve")]
-                if timediff(_ts, seg.ts) >= 0 {
+                if timediff(_ts, seg.header.ts) >= 0 {
                     seg.fastack = seg.fastack.wrapping_add(1);
                 }
             }
@@ -648,12 +600,10 @@ impl<Output> Kcp<Output> {
         self.acklist.push_back((sn, ts));
     }
 
-    fn parse_data(&mut self, new_segment: KcpSegment) {
-        let sn = new_segment.sn;
+    fn parse_data(&mut self, new_segment: Segment<'_>) {
+        let sn = new_segment.header.sn;
 
-        if timediff(sn, self.rcv_nxt.wrapping_add(self.rcv_wnd as u32)) >= 0
-            || timediff(sn, self.rcv_nxt) < 0
-        {
+        if timediff(sn, self.rcv_nxt) < 0 {
             return;
         }
 
@@ -661,18 +611,20 @@ impl<Output> Kcp<Output> {
         let mut new_index = self.rcv_buf.len();
 
         for segment in self.rcv_buf.iter().rev() {
-            if segment.sn == sn {
+            if segment.header.sn == sn {
                 repeat = true;
                 break;
             }
-            if timediff(sn, segment.sn) > 0 {
+            if timediff(sn, segment.header.sn) > 0 {
                 break;
             }
             new_index -= 1;
         }
 
         if !repeat {
-            self.rcv_buf.insert(new_index, new_segment);
+            let data = BytesMut::from(new_segment.payload);
+            let segment = KcpSegment::new(new_segment.header, data);
+            self.rcv_buf.insert(new_index, segment);
         }
 
         // move available data from rcv_buf -> rcv_queue
@@ -723,12 +675,11 @@ impl<Output> Kcp<Output> {
         let old_una = self.snd_una;
         let mut latest_ts = 0;
 
-        let mut buf = Cursor::new(buf);
-        while buf.remaining() >= KCP_OVERHEAD {
-            let conv = buf.get_u32_le();
+        let mut remaining = buf;
+        while remaining.len() >= KCP_OVERHEAD {
+            // A new conversation takes effect even if decoding later fails.
+            let conv = get_conv(remaining);
             if conv != self.conv {
-                // This allows getting conv from this call, which allows us to allocate
-                // conv from the server side.
                 if self.input_conv {
                     debug!("input conv={} updated, original conv={}", conv, self.conv);
                     self.conv = conv;
@@ -739,39 +690,24 @@ impl<Output> Kcp<Output> {
                 }
             }
 
-            let cmd = buf.get_u8();
-            let frg = buf.get_u8();
-            let wnd = buf.get_u16_le();
-            let ts = buf.get_u32_le();
-            let sn = buf.get_u32_le();
-            let una = buf.get_u32_le();
-            let len = buf.get_u32_le() as usize;
-
-            if buf.remaining() < len {
-                debug!(
-                    "input bufsize={} payload length={} remaining={} not match",
-                    input_size,
-                    len,
-                    buf.remaining()
-                );
-                return Err(Error::InvalidSegmentDataSize(len, buf.remaining()));
-            }
-
-            match cmd {
-                KCP_CMD_PUSH | KCP_CMD_ACK | KCP_CMD_WASK | KCP_CMD_WINS => {}
-                _ => {
-                    debug!("input cmd={} unrecognized", cmd);
-                    return Err(Error::UnsupportedCmd(cmd));
-                }
-            }
-
+            let (segment, rest) =
+                decode(remaining).inspect_err(|err| debug!("input bufsize={input_size} {err}"))?;
+            remaining = rest;
+            let Header {
+                cmd,
+                wnd,
+                ts,
+                sn,
+                una,
+                ..
+            } = segment.header;
             self.rmt_wnd = wnd;
 
             self.parse_una(una);
             self.shrink_buf();
 
             match cmd {
-                KCP_CMD_ACK => {
+                Command::Ack => {
                     let rtt = timediff(self.current, ts);
                     if rtt >= 0 {
                         self.update_ack(rtt as u32);
@@ -803,49 +739,25 @@ impl<Output> Kcp<Output> {
                         self.rx_rto
                     );
                 }
-                KCP_CMD_PUSH => {
+                Command::Push => {
                     trace!("input psh: sn={} ts={}", sn, ts);
 
                     if timediff(sn, self.rcv_nxt.wrapping_add(self.rcv_wnd as u32)) < 0 {
                         self.ack_push(sn, ts);
-                        if timediff(sn, self.rcv_nxt) >= 0 {
-                            let sbuf = match buf.chunk().get(..len) {
-                                Some(data) => BytesMut::from(data),
-                                None => {
-                                    return Err(Error::InvalidSegmentDataSize(len, buf.remaining()))
-                                }
-                            };
-
-                            let mut segment = KcpSegment::new_with_data(sbuf);
-
-                            segment.conv = conv;
-                            segment.cmd = cmd;
-                            segment.frg = frg;
-                            segment.wnd = wnd;
-                            segment.ts = ts;
-                            segment.sn = sn;
-                            segment.una = una;
-
-                            self.parse_data(segment);
-                        }
+                        self.parse_data(segment);
                     }
                 }
-                KCP_CMD_WASK => {
-                    // ready to send back IKCP_CMD_WINS in ikcp_flush
+                Command::Wask => {
+                    // ready to send back WINS in ikcp_flush
                     // tell remote my window size
                     trace!("input probe");
                     self.probe |= KCP_ASK_TELL;
                 }
-                KCP_CMD_WINS => {
+                Command::Wins => {
                     // Do nothing
                     trace!("input wins: {}", wnd);
                 }
-                _ => unreachable!(),
             }
-
-            // Force skip unread data
-            let next_pos = buf.position() + len as u64;
-            buf.set_position(next_pos);
         }
 
         if flag {
@@ -872,7 +784,7 @@ impl<Output> Kcp<Output> {
             }
         }
 
-        Ok(buf.position() as usize)
+        Ok(input_size - remaining.len())
     }
 
     fn wnd_unused(&self) -> u16 {
@@ -911,20 +823,25 @@ impl<Output> Kcp<Output> {
         }
     }
 
-    fn ack_segment(&self) -> KcpResult<KcpSegment> {
+    fn ack_segment(&self) -> KcpResult<Segment<'static>> {
         if !self.updated {
             debug!("flush updated() must be called at least once");
             return Err(Error::NeedUpdate);
         }
 
-        let segment = KcpSegment {
+        let header = Header {
             conv: self.conv,
-            cmd: KCP_CMD_ACK,
+            cmd: Command::Ack,
+            frg: 0,
             wnd: self.wnd_unused(),
+            ts: 0,
+            sn: 0,
             una: self.rcv_nxt,
-            ..Default::default()
         };
-        Ok(segment)
+        Ok(Segment {
+            header,
+            payload: &[],
+        })
     }
 
     /// Determine when you should call `update`.
@@ -1099,7 +1016,7 @@ impl<Output> Kcp<Output> {
 }
 
 impl<Output: Write> Kcp<Output> {
-    fn _flush_ack(&mut self, segment: &mut KcpSegment) -> KcpResult<()> {
+    fn _flush_ack(&mut self, segment: &mut Segment<'_>) -> KcpResult<()> {
         // flush acknowledges
         // while let Some((sn, ts)) = self.acklist.pop_front() {
         for &(sn, ts) in &self.acklist {
@@ -1107,34 +1024,34 @@ impl<Output: Write> Kcp<Output> {
                 self.output.write_all(&self.buf)?;
                 self.buf.clear();
             }
-            segment.sn = sn;
-            segment.ts = ts;
-            segment.encode(&mut self.buf);
+            segment.header.sn = sn;
+            segment.header.ts = ts;
+            segment.encode(&mut self.buf)?;
         }
         self.acklist.clear();
 
         Ok(())
     }
 
-    fn _flush_probe_commands(&mut self, cmd: u8, segment: &mut KcpSegment) -> KcpResult<()> {
-        segment.cmd = cmd;
+    fn _flush_probe_commands(&mut self, cmd: Command, segment: &mut Segment<'_>) -> KcpResult<()> {
+        segment.header.cmd = cmd;
         if self.buf.len() + KCP_OVERHEAD > self.mtu {
             self.output.write_all(&self.buf)?;
             self.buf.clear();
         }
-        segment.encode(&mut self.buf);
+        segment.encode(&mut self.buf)?;
         Ok(())
     }
 
-    fn flush_probe_commands(&mut self, segment: &mut KcpSegment) -> KcpResult<()> {
+    fn flush_probe_commands(&mut self, segment: &mut Segment<'_>) -> KcpResult<()> {
         // flush window probing commands
         if (self.probe & KCP_ASK_SEND) != 0 {
-            self._flush_probe_commands(KCP_CMD_WASK, segment)?;
+            self._flush_probe_commands(Command::Wask, segment)?;
         }
 
         // flush window probing commands
         if (self.probe & KCP_ASK_TELL) != 0 {
-            self._flush_probe_commands(KCP_CMD_WINS, segment)?;
+            self._flush_probe_commands(Command::Wins, segment)?;
         }
         self.probe = 0;
         Ok(())
@@ -1153,18 +1070,19 @@ impl<Output: Write> Kcp<Output> {
         self.probe_wnd_size();
         self.flush_probe_commands(&mut segment)?;
 
-        let mut batch = self.begin_send(segment.wnd);
+        let mut batch = self.begin_send(segment.header.wnd);
         for snd_segment in &mut self.snd_buf {
             if !batch.prepare(snd_segment, &mut self.xmit) {
                 continue;
             }
 
-            if self.buf.len() + snd_segment.encoded_len() > self.mtu {
+            let segment = snd_segment.as_segment();
+            if self.buf.len() + segment.encoded_len() > self.mtu {
                 self.output.write_all(&self.buf)?;
                 self.buf.clear();
             }
 
-            snd_segment.encode(&mut self.buf);
+            segment.encode(&mut self.buf)?;
             if snd_segment.xmit >= self.dead_link {
                 self.state = -1;
             }
@@ -1194,7 +1112,7 @@ impl<Output: Write> Kcp<Output> {
 
 #[cfg(feature = "tokio")]
 impl<Output: AsyncWrite + Unpin> Kcp<Output> {
-    async fn _async_flush_ack(&mut self, segment: &mut KcpSegment) -> KcpResult<()> {
+    async fn _async_flush_ack(&mut self, segment: &mut Segment<'_>) -> KcpResult<()> {
         // flush acknowledges
         // while let Some((sn, ts)) = self.acklist.pop_front() {
         for &(sn, ts) in &self.acklist {
@@ -1202,9 +1120,9 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
                 self.output.write_all(&self.buf).await?;
                 self.buf.clear();
             }
-            segment.sn = sn;
-            segment.ts = ts;
-            segment.encode(&mut self.buf);
+            segment.header.sn = sn;
+            segment.header.ts = ts;
+            segment.encode(&mut self.buf)?;
         }
         self.acklist.clear();
 
@@ -1213,28 +1131,28 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
 
     async fn _async_flush_probe_commands(
         &mut self,
-        cmd: u8,
-        segment: &mut KcpSegment,
+        cmd: Command,
+        segment: &mut Segment<'_>,
     ) -> KcpResult<()> {
-        segment.cmd = cmd;
+        segment.header.cmd = cmd;
         if self.buf.len() + KCP_OVERHEAD > self.mtu {
             self.output.write_all(&self.buf).await?;
             self.buf.clear();
         }
-        segment.encode(&mut self.buf);
+        segment.encode(&mut self.buf)?;
         Ok(())
     }
 
-    async fn async_flush_probe_commands(&mut self, segment: &mut KcpSegment) -> KcpResult<()> {
+    async fn async_flush_probe_commands(&mut self, segment: &mut Segment<'_>) -> KcpResult<()> {
         // flush window probing commands
         if (self.probe & KCP_ASK_SEND) != 0 {
-            self._async_flush_probe_commands(KCP_CMD_WASK, segment)
+            self._async_flush_probe_commands(Command::Wask, segment)
                 .await?;
         }
 
         // flush window probing commands
         if (self.probe & KCP_ASK_TELL) != 0 {
-            self._async_flush_probe_commands(KCP_CMD_WINS, segment)
+            self._async_flush_probe_commands(Command::Wins, segment)
                 .await?;
         }
         self.probe = 0;
@@ -1254,18 +1172,19 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
         self.probe_wnd_size();
         self.async_flush_probe_commands(&mut segment).await?;
 
-        let mut batch = self.begin_send(segment.wnd);
+        let mut batch = self.begin_send(segment.header.wnd);
         for snd_segment in &mut self.snd_buf {
             if !batch.prepare(snd_segment, &mut self.xmit) {
                 continue;
             }
 
-            if self.buf.len() + snd_segment.encoded_len() > self.mtu {
+            let segment = snd_segment.as_segment();
+            if self.buf.len() + segment.encoded_len() > self.mtu {
                 self.output.write_all(&self.buf).await?;
                 self.buf.clear();
             }
 
-            snd_segment.encode(&mut self.buf);
+            segment.encode(&mut self.buf)?;
             if snd_segment.xmit >= self.dead_link {
                 self.state = -1;
             }

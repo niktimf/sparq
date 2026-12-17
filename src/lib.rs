@@ -15,7 +15,8 @@ pub mod prelude {
 }
 
 pub use error::Error;
-pub use kcp::{get_conv, get_sn, set_conv, Kcp, KCP_OVERHEAD};
+pub use kcp::Kcp;
+pub use sparq_wire::{get_conv, get_sn, set_conv, KCP_OVERHEAD};
 
 /// KCP result
 pub type KcpResult<T> = Result<T, Error>;

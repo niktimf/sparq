@@ -1,0 +1,16 @@
+[package]
+name = "sparq-wire"
+version.workspace = true
+description = "KCP segment encoding and decoding for sparq"
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rstest.workspace = true
+assert2.workspace = true
+proptest.workspace = true
