@@ -1,12 +1,14 @@
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 
 use assert2::{assert, check};
 use rstest::rstest;
-use sparq::{Error, Kcp, KCP_OVERHEAD};
+use sparq::{get_sn, Error, Kcp, KCP_OVERHEAD};
 
+use crate::support::delivery::{expect_empty, expect_message, one_packet};
+use crate::support::fragments::payload;
 use crate::support::segment::{numbers, PUSH};
-use crate::support::session;
 use crate::support::timers::stream;
+use crate::support::{session, Outbox};
 
 #[rstest]
 #[case::empty(0)]
@@ -65,6 +67,66 @@ fn a_writer_full_after_the_header_reports_a_short_write() {
     assert!(let Err(Error::IoError(error)) = result);
     check!(error.kind() == ErrorKind::WriteZero);
     check!(header[4] == PUSH);
+}
+
+struct FailFirstWrite {
+    failed: bool,
+    output: Outbox,
+}
+
+impl Write for FailFirstWrite {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if !self.failed {
+            self.failed = true;
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        self.output.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+#[test]
+fn three_full_segments_reach_the_peer_once_after_the_first_write_fails() {
+    let packets = Outbox::default();
+    let mut alice = Kcp::new(
+        7,
+        FailFirstWrite {
+            failed: false,
+            output: packets.clone(),
+        },
+    );
+    let (mut bob, acks) = session();
+    alice.set_nodelay(true, 20, 0, true);
+    let message = payload(3 * alice.mss());
+    alice.send(&message).unwrap();
+
+    assert!(let Err(Error::IoError(error)) = alice.update(0));
+    assert!(error.kind() == ErrorKind::WouldBlock);
+    assert!(packets.is_empty());
+    alice.flush().unwrap();
+
+    // У сегмента 1 таймер уже запущен к моменту отказа записи сегмента 0.
+    let immediate = packets.take();
+    assert!(let [first, third] = immediate.as_slice());
+    assert!([get_sn(first), get_sn(third)] == [0, 2]);
+    for packet in immediate {
+        bob.input(&packet).unwrap();
+    }
+    bob.update(0).unwrap();
+    for ack in acks.take() {
+        alice.input(&ack).unwrap();
+    }
+    assert!(alice.wait_snd() == 1);
+
+    alice.update(200).unwrap();
+    let retry = one_packet(&packets);
+    assert!(get_sn(&retry) == 1);
+    bob.input(&retry).unwrap();
+    expect_message(&mut bob, &message);
+    expect_empty(&mut bob);
 }
 
 #[test]
