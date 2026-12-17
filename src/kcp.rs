@@ -472,7 +472,15 @@ impl<Output> Kcp<Output> {
         }
     }
 
-    /// Send bytes into buffer
+    /// Queues data for transmission and returns the number of bytes accepted.
+    ///
+    /// In stream mode, a large write may only fill the last queued segment.
+    /// After a short write of `n` bytes, retry `&buf[n..]` in smaller chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UserBufTooBig`] if the write needs 128 or more new
+    /// segments and no bytes were accepted.
     pub fn send(&mut self, mut buf: &[u8]) -> KcpResult<usize> {
         let mut sent_size = 0;
 
@@ -514,6 +522,9 @@ impl<Output> Kcp<Output> {
         };
 
         if count >= KCP_WND_RCV as usize {
+            if sent_size > 0 {
+                return Ok(sent_size);
+            }
             debug!("send bufsize={} mss={} too large", buf.len(), self.mss);
             return Err(Error::UserBufTooBig);
         }
@@ -561,6 +572,18 @@ impl<Output> Kcp<Output> {
             .rx_srtt
             .saturating_add(cmp::max(self.interval, self.rx_rttval.saturating_mul(4)));
         self.rx_rto = bound(self.rx_minrto, rto, KCP_RTO_MAX);
+    }
+
+    fn first_resend_ts(&self) -> u32 {
+        // KCP adds one eighth of the RTO on the first send in normal mode.
+        const MARGIN_DIVISOR: u32 = 8;
+        let margin = if self.nodelay {
+            0
+        } else {
+            self.rx_rto / MARGIN_DIVISOR
+        };
+        let delay = self.rx_rto.saturating_add(margin).min(KCP_RTO_MAX);
+        self.current.wrapping_add(delay)
     }
 
     #[inline]
@@ -836,14 +859,13 @@ impl<Output> Kcp<Output> {
                     self.incr = mss;
                 }
                 self.incr += (mss * mss) / self.incr + (mss / 16);
-                if (self.cwnd as usize + 1) * mss <= self.incr {
-                    // self.cwnd += 1;
-                    self.cwnd = ((self.incr + mss - 1) / if mss > 0 { mss } else { 1 }) as u16;
+                if (usize::from(self.cwnd) + 1) * mss <= self.incr {
+                    // Cap bytes before converting the segment count to u16.
+                    let limit = usize::from(self.rmt_wnd).saturating_mul(mss);
+                    self.incr = self.incr.min(limit);
+                    let cwnd = self.incr.div_ceil(mss);
+                    self.cwnd = u16::try_from(cwnd).unwrap_or(self.rmt_wnd);
                 }
-            }
-            if self.cwnd > self.rmt_wnd {
-                self.cwnd = self.rmt_wnd;
-                self.incr = self.rmt_wnd as usize * mss;
             }
         }
 
@@ -1185,7 +1207,7 @@ impl<Output: Write> Kcp<Output> {
             u32::MAX
         };
 
-        let rtomin = if !self.nodelay { self.rx_rto >> 3 } else { 0 };
+        let first_resend_ts = self.first_resend_ts();
 
         let mut lost = false;
         let mut change = 0;
@@ -1197,10 +1219,7 @@ impl<Output: Write> Kcp<Output> {
                 need_send = true;
                 snd_segment.xmit += 1;
                 snd_segment.rto = self.rx_rto;
-                snd_segment.resendts = self
-                    .current
-                    .wrapping_add(snd_segment.rto)
-                    .wrapping_add(rtomin);
+                snd_segment.resendts = first_resend_ts;
             } else if timediff(self.current, snd_segment.resendts) >= 0 {
                 need_send = true;
                 snd_segment.xmit += 1;
@@ -1432,7 +1451,7 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
             u32::MAX
         };
 
-        let rtomin = if !self.nodelay { self.rx_rto >> 3 } else { 0 };
+        let first_resend_ts = self.first_resend_ts();
 
         let mut lost = false;
         let mut change = 0;
@@ -1444,10 +1463,7 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
                 need_send = true;
                 snd_segment.xmit += 1;
                 snd_segment.rto = self.rx_rto;
-                snd_segment.resendts = self
-                    .current
-                    .wrapping_add(snd_segment.rto)
-                    .wrapping_add(rtomin);
+                snd_segment.resendts = first_resend_ts;
             } else if timediff(self.current, snd_segment.resendts) >= 0 {
                 need_send = true;
                 snd_segment.xmit += 1;

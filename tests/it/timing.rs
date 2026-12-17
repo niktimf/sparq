@@ -196,7 +196,6 @@ fn the_largest_measurable_round_trip_limits_the_next_timeout_to_a_minute(
 
 #[rstest]
 #[case::nodelay(true)]
-#[ignore = "bug: without nodelay the first retry waits 67.5 s after a long RTT"]
 #[case::normal(false)]
 fn after_a_twenty_second_round_trip_both_retries_are_one_minute_apart(#[case] nodelay: bool) {
     let (mut alice, to_bob) = stream(nodelay);

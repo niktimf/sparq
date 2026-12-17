@@ -109,24 +109,31 @@ pub(crate) fn number() -> impl Strategy<Value = u32> {
     prop_oneof![any::<u32>(), boundaries(), nearby]
 }
 
-// В одной датаграмме может быть несколько сегментов.
-#[track_caller]
-pub(crate) fn numbers(out: &Outbox, command: u8) -> Vec<u32> {
-    let mut numbers = Vec::new();
-    for datagram in out.take() {
-        let mut bytes = datagram.as_slice();
-        while bytes.has_remaining() {
-            let conv = bytes.get_u32_le();
-            let cmd = bytes.get_u8();
-            assert!(conv == 7 && cmd == command);
-            bytes.advance(7); // frg, wnd, ts
-            numbers.push(bytes.get_u32_le());
-            bytes.advance(4); // una
-            let len = usize::try_from(bytes.get_u32_le()).unwrap();
-            bytes.advance(len);
-        }
+fn next_number(bytes: &mut &[u8], command: u8) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
     }
-    numbers
+    let conv = bytes.get_u32_le();
+    let cmd = bytes.get_u8();
+    assert!(conv == 7 && cmd == command);
+    bytes.advance(7); // frg, wnd, ts
+    let sn = bytes.get_u32_le();
+    bytes.advance(4); // una
+    let len = usize::try_from(bytes.get_u32_le()).unwrap();
+    bytes.advance(len);
+    Some(sn)
+}
+
+// В одной датаграмме может быть несколько сегментов.
+pub(crate) fn numbers(out: &Outbox, command: u8) -> Vec<u32> {
+    let packets = out.take();
+    packets
+        .iter()
+        .flat_map(|packet| {
+            let mut bytes = packet.as_slice();
+            std::iter::from_fn(move || next_number(&mut bytes, command))
+        })
+        .collect()
 }
 
 #[track_caller]
