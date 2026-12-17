@@ -1,12 +1,14 @@
-use assert2::assert;
+use assert2::{assert, check};
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_assert, proptest};
-use sparq::{Error, Kcp};
+use rstest::rstest;
+use sparq::{get_conv, get_sn, set_conv, Error, Kcp};
 
+use crate::support::delivery::{expect_empty, expect_message};
 use crate::support::segment::{
     number, reject_then_receive, Segment, ACK, PUSH, WINDOW_ASK, WINDOW_TELL,
 };
-use crate::support::Outbox;
+use crate::support::{session, Outbox};
 
 #[test]
 fn a_foreign_conversation_is_rejected_without_disrupting_delivery() {
@@ -43,6 +45,88 @@ fn missing_payload_is_reported_without_disrupting_delivery() {
     let error = reject_then_receive(&short);
 
     assert!(let Error::InvalidSegmentDataSize(3, 2) = error);
+}
+
+#[rstest]
+#[case::one_byte(1)]
+#[case::one_byte_short(23)]
+fn a_partial_next_header_does_not_count_toward_consumed_bytes(#[case] tail: usize) {
+    let (mut sut, _) = session();
+    let first = Segment::push(0, b"good").encode();
+    let datagram = [first.as_slice(), &[0; 23][..tail]].concat();
+
+    let consumed = sut.input(&datagram).unwrap();
+
+    check!(consumed == first.len());
+    expect_message(&mut sut, b"good");
+}
+
+#[test]
+fn a_truncated_second_payload_leaves_the_first_message_available() {
+    let (mut sut, _) = session();
+    let mut datagram = [
+        Segment::push(0, b"good").encode(),
+        Segment::push(1, b"x").encode(),
+    ]
+    .concat();
+    datagram.pop();
+
+    let result = sut.input(&datagram);
+
+    assert!(let Err(Error::InvalidSegmentDataSize(1, 0)) = result);
+    expect_message(&mut sut, b"good");
+    expect_empty(&mut sut);
+}
+
+fn malformed_foreign_segment() -> Vec<u8> {
+    let mut segment = Segment::push(0, b"bad");
+    segment.conv = 8;
+    segment.cmd = 0;
+    let mut bytes = segment.encode();
+    bytes.pop();
+    bytes
+}
+
+#[test]
+fn a_foreign_conversation_takes_precedence_over_bad_length_and_command() {
+    let error = reject_then_receive(&malformed_foreign_segment());
+
+    assert!(let Error::ConvInconsistent(7, 8) = error);
+}
+
+#[test]
+fn the_current_conversation_keeps_the_session_waiting_for_a_new_one() {
+    let (mut sut, _) = session();
+    sut.input_conv();
+
+    sut.input(&Segment::window(1024, 0).encode()).unwrap();
+
+    assert!(sut.waiting_conv());
+}
+
+#[test]
+fn a_new_conversation_is_adopted_before_length_and_command_checks() {
+    let (mut sut, _) = session();
+    sut.input_conv();
+
+    let result = sut.input(&malformed_foreign_segment());
+
+    check!(let Err(Error::InvalidSegmentDataSize(3, 2)) = result);
+    check!(sut.conv() == 8);
+    check!(!sut.waiting_conv());
+}
+
+#[test]
+fn changing_the_conversation_preserves_the_rest_of_the_segment() {
+    let mut segment = Segment::push(0x1234_5678, b"data");
+    let mut datagram = segment.encode();
+    segment.conv = 0x89ab_cdef;
+
+    set_conv(&mut datagram, segment.conv);
+
+    check!(datagram == segment.encode());
+    check!(get_conv(&datagram) == segment.conv);
+    check!(get_sn(&datagram) == 0x1234_5678);
 }
 
 proptest! {
