@@ -13,8 +13,6 @@ pub(super) struct Mtu(usize);
 impl Mtu {
     pub(super) const DEFAULT: Self = Self(1400);
     const MIN: usize = 50;
-    // Room for three datagrams with an extra header each, as in kcp 0.6.0.
-    const BUFFERED_DATAGRAMS: usize = 3;
 
     pub(super) fn get(self) -> usize {
         self.0
@@ -25,17 +23,20 @@ impl Mtu {
         self.0 - KCP_OVERHEAD
     }
 
-    fn buffer_capacity(self) -> usize {
+    // kcp 0.6.0 sized its buffer for three datagrams plus a header each.
+    // sparq added the size check and retains the resulting 32-bit MTU limit.
+    fn legacy_buffer_capacity(self) -> usize {
+        const BUFFERED_DATAGRAMS: usize = 3;
         self.0
             .saturating_add(KCP_OVERHEAD)
-            .saturating_mul(Self::BUFFERED_DATAGRAMS)
+            .saturating_mul(BUFFERED_DATAGRAMS)
     }
 }
 
 impl TryFrom<usize> for Mtu {
     type Error = Error;
 
-    /// The payload length must fit in `u32` and the output buffer in
+    /// The payload length must fit in `u32` and the legacy buffer in
     /// `isize::MAX` bytes.
     fn try_from(bytes: usize) -> KcpResult<Self> {
         if bytes < Self::MIN || bytes < KCP_OVERHEAD {
@@ -44,7 +45,7 @@ impl TryFrom<usize> for Mtu {
         }
         let mtu = Self(bytes);
         let mss_fits = u32::try_from(mtu.mss()).is_ok();
-        let buffer_fits = isize::try_from(mtu.buffer_capacity()).is_ok();
+        let buffer_fits = isize::try_from(mtu.legacy_buffer_capacity()).is_ok();
         if mss_fits && buffer_fits {
             Ok(mtu)
         } else {
@@ -78,18 +79,17 @@ impl fmt::Debug for Datagram {
 
 impl Datagram {
     pub(super) fn new(mtu: Mtu) -> Self {
-        let buf = BytesMut::with_capacity(mtu.buffer_capacity());
-        Self { buf, mtu }
+        Self {
+            buf: BytesMut::new(),
+            mtu,
+        }
     }
 
     pub(super) fn mtu(&self) -> Mtu {
         self.mtu
     }
 
-    /// Grow the buffer for a larger MTU; it never shrinks.
     pub(super) fn set_mtu(&mut self, mtu: Mtu) {
-        let missing = mtu.buffer_capacity().saturating_sub(self.buf.capacity());
-        self.buf.reserve(missing);
         self.mtu = mtu;
     }
 
@@ -110,9 +110,16 @@ impl Datagram {
     /// # Errors
     /// The payload does not fit the wire length field.
     pub(super) fn push(&mut self, segment: &Segment<'_>) -> KcpResult<Placement> {
-        // A segment queued before an MTU reduction still goes out whole.
-        let room = self.mtu.get().saturating_sub(self.buf.len());
-        if !self.buf.is_empty() && segment.encoded_len() > room {
+        let len = segment.encoded_len();
+        if self.buf.is_empty() {
+            // Reserve room for more segments without committing a huge MTU.
+            // encode reserves the full segment if it exceeds this estimate.
+            let initial = self.mtu.get().min(Mtu::DEFAULT.get());
+            if len < initial {
+                self.buf.reserve(initial);
+            }
+        } else if len > self.mtu.get().saturating_sub(self.buf.len()) {
+            // A segment queued before an MTU reduction goes out on its own.
             return Ok(Placement::NextDatagram);
         }
         segment.encode(&mut self.buf)?;

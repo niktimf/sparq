@@ -54,8 +54,10 @@ impl Session {
     ///
     /// # Errors
     /// Returns [`Error::InvalidMtu`](crate::Error::InvalidMtu) if the MTU is
-    /// below 50 bytes, the payload length exceeds `u32::MAX`, or the output
-    /// buffer would exceed `isize::MAX` bytes.
+    /// below 50 bytes or the maximum payload length exceeds `u32::MAX`.
+    /// On 32-bit targets, sparq still rejects an MTU if
+    /// `3 * (mtu + KCP_OVERHEAD)` exceeds `isize::MAX`. The buffer size
+    /// formula came from kcp 0.6.0. sparq added the check.
     pub fn set_mtu(&mut self, mtu: usize) -> KcpResult<()> {
         let mtu = Mtu::try_from(mtu)?;
         self.datagram.set_mtu(mtu);

@@ -46,6 +46,57 @@ fn only_overflowing_acks_trigger_a_write_before_the_deadline(
 }
 
 #[test]
+fn increasing_the_mtu_keeps_a_buffered_ack_and_fits_the_next_message() {
+    let mut sut = Session::new(ConversationId::new(7));
+    sut.set_nodelay(true, 20, 0, true);
+    sut.set_mtu(50).unwrap();
+    assert!(drain(sut.update(0).unwrap()).is_empty());
+    sut.input(&packet(128, &[(Push, 1, 11)])).unwrap();
+    assert!(drain(sut.flush_ack().unwrap()).is_empty());
+
+    sut.set_mtu(2048).unwrap();
+    // Two 24-byte headers and 2000 bytes of data fill the new MTU.
+    sut.send(&[42; 2000]).unwrap();
+    let packets = drain(sut.flush().unwrap());
+
+    assert!(let [data] = packets.as_slice());
+    let (ack, rest) = decode(data).unwrap();
+    let (push, tail) = decode(rest).unwrap();
+    check!((ack.header.cmd, ack.header.sn, ack.header.ts) == (Ack, 1, 11));
+    check!(push.header.cmd == Push);
+    check!(push.payload == [42; 2000]);
+    check!(tail.is_empty());
+}
+
+#[test]
+fn a_full_receive_queue_acks_the_next_segment_but_una_waits_for_a_read() {
+    let mut sut = Session::new(ConversationId::new(7));
+    for sn in 0..128 {
+        sut.input(&packet(128, &[(Push, sn, 0)])).unwrap();
+    }
+    drop(drain(sut.update(0).unwrap()));
+
+    sut.input(&packet(128, &[(Push, 128, 11)])).unwrap();
+    let packets = drain(sut.flush().unwrap());
+
+    assert!(let [data] = packets.as_slice());
+    let (ack, tail) = decode(data).unwrap();
+    check!((ack.header.cmd, ack.header.sn) == (Ack, 128));
+    check!((ack.header.wnd, ack.header.una) == (0, 128));
+    check!(tail.is_empty());
+
+    assert!(sut.recv(&mut []).unwrap() == 0);
+    sut.input(&packet(128, &[(Wask, 0, 0)])).unwrap();
+    let replies = drain(sut.flush().unwrap());
+
+    assert!(let [reply] = replies.as_slice());
+    let (report, tail) = decode(reply).unwrap();
+    check!(report.header.cmd == Wins);
+    check!((report.header.wnd, report.header.una) == (0, 129));
+    check!(tail.is_empty());
+}
+
+#[test]
 fn cancelling_midway_through_acks_preserves_the_buffer_and_the_entire_list() {
     let mut sut = Session::new(ConversationId::new(7));
     sut.set_mtu(50).unwrap();

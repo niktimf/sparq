@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use bytes::{BufMut, BytesMut};
+use bytes::BufMut;
 use log::{debug, trace};
 use sparq_wire::Segment;
 
@@ -13,7 +13,17 @@ struct Fragment {
     sn: SequenceNumber,
     /// Fragments that follow in the same message; zero ends it.
     remaining: u8,
-    data: BytesMut,
+    data: Box<[u8]>,
+}
+
+impl From<Segment<'_>> for Fragment {
+    fn from(segment: Segment<'_>) -> Self {
+        Self {
+            sn: SequenceNumber::from(segment.header.sn),
+            remaining: segment.header.frg,
+            data: Box::from(segment.payload),
+        }
+    }
 }
 
 /// Sequence number and send time echoed back to the peer in an ACK.
@@ -106,6 +116,12 @@ impl Receiver {
             return;
         }
 
+        if sn == self.next && self.out_of_order.is_empty() && !self.is_full() {
+            self.ready.push_back(Fragment::from(segment));
+            self.next = self.next.next();
+            return;
+        }
+
         // Offsets from `next` keep the order of the numbers.
         let next = self.next;
         let place = self
@@ -114,13 +130,7 @@ impl Receiver {
                 fragment.sn.distance_from(next)
             });
         if let Err(index) = place {
-            let data = BytesMut::from(segment.payload);
-            let fragment = Fragment {
-                sn,
-                remaining: segment.header.frg,
-                data,
-            };
-            self.out_of_order.insert(index, fragment);
+            self.out_of_order.insert(index, Fragment::from(segment));
         }
         self.move_ready();
     }
