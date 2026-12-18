@@ -2,29 +2,29 @@
 
 Аудит 16.12.2026, версия `b26c717`. В исходных тестах отправитель
 принимал собственные сообщения.
-В [новых тестах](../tests/integration_tests/delivery.rs)
+В [новых тестах](../crates/sparq/tests/integration_tests/delivery.rs)
 получатель проверяет запрос и отправляет отличающийся ответ.
 
 ## Что проверяется с 17.12.2026
 
-- [Доставка](../tests/integration_tests/delivery.rs) и
-  [фрагментация](../tests/integration_tests/fragmentation.rs).
-- [Таймеры](../tests/integration_tests/timing.rs),
-  [окна](../tests/integration_tests/window.rs),
-  [быстрый повтор](../tests/integration_tests/fast_resend.rs) и
-  [обработка входных данных](../tests/integration_tests/input.rs).
-- [Переход номеров через ноль](../crates/core/src/session/tests.rs)
+- [Доставка](../crates/sparq/tests/integration_tests/delivery.rs) и
+  [фрагментация](../crates/sparq/tests/integration_tests/fragmentation.rs).
+- [Таймеры](../crates/sparq/tests/integration_tests/timing.rs),
+  [окна](../crates/sparq/tests/integration_tests/window.rs),
+  [быстрый повтор](../crates/sparq/tests/integration_tests/fast_resend.rs) и
+  [обработка входных данных](../crates/sparq/tests/integration_tests/input.rs).
+- [Переход номеров через ноль](../crates/core/src/session/state.rs)
   на четырёх сегментах. Проверяются точные номера повторных отправок.
-- [Совместимость](../tests/integration_tests/interop.rs) с пакетами
+- [Совместимость](../crates/sparq/tests/integration_tests/interop.rs) с пакетами
   двух других ядер.
-- [Границы записи](../tests/integration_tests/limits.rs), [MTU, ошибки записи и
-  асинхронный вывод](../tests/integration_tests/output.rs).
-- [Подготовка датаграмм](../crates/core/tests/integration_tests/main.rs),
+- [Границы записи](../crates/sparq/tests/integration_tests/limits.rs), [MTU, ошибки записи и
+  асинхронный вывод](../crates/sparq/tests/integration_tests/output.rs).
+- [Подготовка датаграмм](../crates/core/tests/integration_tests/flush.rs),
   повторное чтение и подтверждение записи через `Flush`.
 
 ## Проверка окна перегрузки на 32 битах
 
-В [обработчике ACK](../crates/core/src/session/input.rs) выражение
+В [расчёте окна перегрузки](../crates/core/src/outgoing/congestion.rs) выражение
 `mss * mss` переполняло `usize` на 32 битах при MSS 65 536.
 В Miri для `i686-unknown-linux-gnu` воспроизведена паника.
 На 64 битах тот же обмен прошёл.
@@ -180,11 +180,26 @@ ACK до 20 000 мс, пропустить все повторы A. Достав
 
 ## Как организовать файлы
 
-Точка входа интеграционных тестов находится в
-`tests/integration_tests/main.rs`.
-В `delivery.rs`, `timing.rs` и следующих тематических модулях оставить
-сценарии. В `support/` вынести сбор датаграмм и фабрики пакетов по мере
-появления повторов. Общие настройки не должны скрывать условия теста.
+Тест лежит в крейте, поведение которого он проверяет:
+
+- `crates/wire/tests/integration_tests/`: кодек сегмента.
+- `mod tests` внизу файла модуля `sparq-core`: случаи, которые через
+  API не получить за разумное время. Переход номеров через 2^32 без 2^32
+  сегментов и рост окна перегрузки за два миллиона ACK.
+- `crates/core/tests/integration_tests/`: договор `Session` и `Flush`.
+  Порядок датаграмм, отмена отправки, ACK в пределах MTU, `NeedUpdate`,
+  настройки, частичная запись в поток.
+- `crates/sparq/tests/integration_tests/`: поведение KCP через `Kcp`.
+  Доставка, повторы, окна, время, сравнение с C, запись через `Write`
+  и `AsyncWrite`. Фасад сам ничего не решает, поэтому эти тесты
+  проверяют ядро так, как его видит приложение.
+
+`integration_tests/main.rs` только объявляет модули, тесты лежат в
+тематических модулях. В `support/` лежат помощники, которые берут два
+модуля и больше, по файлу на роль. Помощник одного модуля лежит в этом
+модуле выше первого теста, который его вызывает. Общие настройки не
+должны скрывать условия теста. [Проект раскладки](design/core-layout.md)
+объясняет это правило.
 
 Проверять без фич, отдельно с каждой фичей и вместе. Существующие
 шесть случаев заменять после проверки обоих направлений во всех трёх

@@ -1,270 +1,149 @@
-use std::cmp;
+use std::time::Duration;
 
-use bytes::BytesMut;
 use log::{debug, trace};
-use sparq_wire::{decode, get_conv, Command, Header, Segment, KCP_OVERHEAD};
+use sparq_wire::{decode, get_conv, Command, Segment, KCP_OVERHEAD};
 
-use super::{timediff, KcpSegment, Session, KCP_ASK_TELL, KCP_RTO_MAX};
+use super::conversation::Conversation;
+use crate::incoming::Receiver;
+use crate::outgoing::Outgoing;
+use crate::serial::{SequenceNumber, Timestamp};
+use crate::settings::FastResend;
+use crate::time::Clock;
 use crate::{Error, KcpResult};
 
-#[inline]
-fn bound(lower: u32, v: u32, upper: u32) -> u32 {
-    cmp::min(cmp::max(lower, v), upper)
+/// The ACK of a datagram that drives fast resends of earlier segments.
+#[derive(Clone, Copy, Debug)]
+struct LatestAck {
+    sn: SequenceNumber,
+    ts: Timestamp,
 }
 
-impl Session {
-    fn update_ack(&mut self, rtt: u32) {
-        if self.rx_srtt == 0 {
-            self.rx_srtt = rtt;
-            self.rx_rttval = rtt / 2;
+impl LatestAck {
+    // In conserve mode a higher number moves the mark only with a newer
+    // send time.
+    fn update(self, ack: Self) -> Self {
+        let newer = !FastResend::CONSERVE || ack.ts.is_after(self.ts);
+        if ack.sn.is_after(self.sn) && newer {
+            ack
         } else {
-            let delta = rtt.abs_diff(self.rx_srtt);
-            self.rx_rttval = self.rx_rttval.saturating_mul(3).saturating_add(delta) / 4;
-            self.rx_srtt = self.rx_srtt.saturating_mul(7).saturating_add(rtt) / 8;
-            if self.rx_srtt < 1 {
-                self.rx_srtt = 1;
-            }
-        }
-        let rto = self
-            .rx_srtt
-            .saturating_add(cmp::max(self.interval, self.rx_rttval.saturating_mul(4)));
-        self.rx_rto = bound(self.rx_minrto, rto, KCP_RTO_MAX);
-    }
-
-    #[inline]
-    fn shrink_buf(&mut self) {
-        self.snd_una = match self.snd_buf.front() {
-            Some(seg) => seg.header.sn,
-            None => self.snd_nxt,
-        };
-    }
-
-    fn parse_ack(&mut self, sn: u32) {
-        if timediff(sn, self.snd_una) < 0 || timediff(sn, self.snd_nxt) >= 0 {
-            return;
-        }
-
-        let acked = self
-            .snd_buf
-            .iter()
-            .take_while(|seg| timediff(sn, seg.header.sn) >= 0)
-            .position(|seg| seg.header.sn == sn);
-        if let Some(i) = acked {
-            self.snd_buf.remove(i);
+            self
         }
     }
+}
 
-    fn parse_una(&mut self, una: u32) {
-        while let Some(seg) = self.snd_buf.front() {
-            if timediff(una, seg.header.sn) > 0 {
-                self.snd_buf.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
+/// A received datagram read one segment at a time.
+#[derive(Debug)]
+pub(super) struct Segments<'d> {
+    data: &'d [u8],
+    rest: &'d [u8],
+}
 
-    fn parse_fastack(&mut self, sn: u32, _ts: u32) {
-        if timediff(sn, self.snd_una) < 0 || timediff(sn, self.snd_nxt) >= 0 {
-            return;
-        }
-
-        for seg in &mut self.snd_buf {
-            if timediff(sn, seg.header.sn) < 0 {
-                break;
-            } else if sn != seg.header.sn {
-                #[cfg(not(feature = "fastack-conserve"))]
-                {
-                    seg.fastack = seg.fastack.wrapping_add(1);
-                }
-                #[cfg(feature = "fastack-conserve")]
-                if timediff(_ts, seg.header.ts) >= 0 {
-                    seg.fastack = seg.fastack.wrapping_add(1);
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn ack_push(&mut self, sn: u32, ts: u32) {
-        self.acklist.push_back((sn, ts));
-    }
-
-    fn parse_data(&mut self, new_segment: Segment<'_>) {
-        let sn = new_segment.header.sn;
-
-        if timediff(sn, self.rcv_nxt) < 0 {
-            return;
-        }
-
-        let mut repeat = false;
-        let mut new_index = self.rcv_buf.len();
-
-        for segment in self.rcv_buf.iter().rev() {
-            if segment.header.sn == sn {
-                repeat = true;
-                break;
-            }
-            if timediff(sn, segment.header.sn) > 0 {
-                break;
-            }
-            new_index -= 1;
-        }
-
-        if !repeat {
-            let data = BytesMut::from(new_segment.payload);
-            let segment = KcpSegment::new(new_segment.header, data);
-            self.rcv_buf.insert(new_index, segment);
-        }
-
-        self.move_buf();
-    }
-
-    /// Accept the next different conversation ID in a complete header.
-    /// The change takes effect even if decoding that segment later fails.
-    #[inline]
-    pub fn input_conv(&mut self) {
-        self.input_conv = true;
-    }
-
-    /// Whether a different conversation ID is expected.
-    #[inline]
-    pub fn waiting_conv(&self) -> bool {
-        self.input_conv
-    }
-
-    /// Process one datagram and return the number of bytes consumed.
-    /// A trailing partial header after a complete segment is ignored.
-    ///
+impl<'d> Segments<'d> {
     /// # Errors
-    /// A short datagram, unexpected conversation ID, invalid segment length
-    /// or unknown command stops processing. Earlier segments remain applied.
-    pub fn input(&mut self, buf: &[u8]) -> KcpResult<usize> {
-        let input_size = buf.len();
-
-        trace!("[RI] {} bytes", buf.len());
-
-        if buf.len() < KCP_OVERHEAD {
+    /// Returns [`Error::InvalidSegmentSize`] for a datagram shorter than
+    /// one header.
+    pub(super) fn new(data: &'d [u8]) -> KcpResult<Self> {
+        trace!("[RI] {} bytes", data.len());
+        if data.len() < KCP_OVERHEAD {
             debug!(
                 "input bufsize={} too small, at least {}",
-                buf.len(),
+                data.len(),
                 KCP_OVERHEAD
             );
-            return Err(Error::InvalidSegmentSize(buf.len()));
+            return Err(Error::InvalidSegmentSize(data.len()));
         }
+        Ok(Self { data, rest: data })
+    }
 
-        let mut flag = false;
-        let mut max_ack = 0;
-        let old_una = self.snd_una;
-        let mut latest_ts = 0;
+    /// Decode the next segment of `conversation`. A trailing partial
+    /// header ends the datagram.
+    ///
+    /// # Errors
+    /// An unexpected conversation ID, invalid segment length or unknown
+    /// command.
+    pub(super) fn next_segment(
+        &mut self,
+        conversation: &mut Conversation,
+    ) -> KcpResult<Option<Segment<'d>>> {
+        if self.rest.len() < KCP_OVERHEAD {
+            return Ok(None);
+        }
+        // A new conversation takes effect even if decoding later fails.
+        conversation.check(get_conv(self.rest))?;
+        let (segment, rest) = decode(self.rest)
+            .inspect_err(|err| debug!("input bufsize={} {err}", self.data.len()))?;
+        self.rest = rest;
+        Ok(Some(segment))
+    }
 
-        let mut remaining = buf;
-        while remaining.len() >= KCP_OVERHEAD {
-            // A new conversation takes effect even if decoding later fails.
-            let conv = get_conv(remaining);
-            if conv != self.conv {
-                if self.input_conv {
-                    debug!("input conv={} updated, original conv={}", conv, self.conv);
-                    self.conv = conv;
-                    self.input_conv = false;
-                } else {
-                    debug!("input conv={} expected conv={} not match", conv, self.conv);
-                    return Err(Error::ConvInconsistent(self.conv, conv));
-                }
+    /// Bytes read so far.
+    pub(super) fn consumed(&self) -> usize {
+        self.data.len() - self.rest.len()
+    }
+}
+
+/// Applies the segments of one datagram to both halves of the session.
+pub(super) struct Input<'s> {
+    outgoing: &'s mut Outgoing,
+    receiver: &'s mut Receiver,
+    /// Header time of the last update, for round trips.
+    now: Timestamp,
+    interval: Duration,
+    /// Oldest unacknowledged segment before the datagram.
+    acknowledged: SequenceNumber,
+    latest: Option<LatestAck>,
+}
+
+impl<'s> Input<'s> {
+    pub(super) fn new(
+        outgoing: &'s mut Outgoing,
+        receiver: &'s mut Receiver,
+        clock: &Clock,
+    ) -> Self {
+        let acknowledged = outgoing.unacknowledged();
+        Self {
+            outgoing,
+            receiver,
+            now: clock.timestamp(),
+            interval: clock.interval(),
+            acknowledged,
+            latest: None,
+        }
+    }
+
+    pub(super) fn apply(&mut self, segment: Segment<'_>) {
+        let header = segment.header;
+        self.outgoing
+            .on_segment(header.wnd, SequenceNumber::from(header.una));
+
+        let sn = SequenceNumber::from(header.sn);
+        let ts = Timestamp::from_millis(header.ts);
+        match header.cmd {
+            Command::Ack => {
+                self.outgoing.acknowledge(sn, ts, self.now, self.interval);
+                let ack = LatestAck { sn, ts };
+                self.latest = Some(self.latest.map_or(ack, |known| known.update(ack)));
             }
-
-            let (segment, rest) =
-                decode(remaining).inspect_err(|err| debug!("input bufsize={input_size} {err}"))?;
-            remaining = rest;
-            let Header {
-                cmd,
-                wnd,
-                ts,
-                sn,
-                una,
-                ..
-            } = segment.header;
-            self.rmt_wnd = wnd;
-
-            self.parse_una(una);
-            self.shrink_buf();
-
-            match cmd {
-                Command::Ack => {
-                    let rtt = timediff(self.current, ts);
-                    if let Ok(rtt) = u32::try_from(rtt) {
-                        self.update_ack(rtt);
-                    }
-                    self.parse_ack(sn);
-                    self.shrink_buf();
-
-                    if !flag {
-                        flag = true;
-                        max_ack = sn;
-                        latest_ts = ts;
-                    } else if timediff(sn, max_ack) > 0 {
-                        #[cfg(not(feature = "fastack-conserve"))]
-                        {
-                            max_ack = sn;
-                            latest_ts = ts;
-                        }
-                        #[cfg(feature = "fastack-conserve")]
-                        if timediff(ts, latest_ts) > 0 {
-                            max_ack = sn;
-                            latest_ts = ts;
-                        }
-                    }
-
-                    trace!(
-                        "input ack: sn={} rtt={} rto={}",
-                        sn,
-                        timediff(self.current, ts),
-                        self.rx_rto
-                    );
-                }
-                Command::Push => {
-                    trace!("input psh: sn={} ts={}", sn, ts);
-
-                    if timediff(sn, self.rcv_nxt.wrapping_add(u32::from(self.rcv_wnd))) < 0 {
-                        self.ack_push(sn, ts);
-                        self.parse_data(segment);
-                    }
-                }
-                Command::Wask => {
-                    trace!("input probe");
-                    self.probe |= KCP_ASK_TELL;
-                }
-                Command::Wins => {
-                    trace!("input wins: {}", wnd);
-                }
+            Command::Push => {
+                trace!("input psh: sn={} ts={}", header.sn, header.ts);
+                self.receiver.accept(segment);
             }
-        }
-
-        if flag {
-            self.parse_fastack(max_ack, latest_ts);
-        }
-
-        if timediff(self.snd_una, old_una) > 0 && self.cwnd < self.rmt_wnd {
-            // set_mtu bounds MSS to u32, so its square fits in u64.
-            let mss = self.mss as u64;
-            if self.cwnd < self.ssthresh {
-                self.cwnd += 1;
-                self.incr += mss;
-            } else {
-                if self.incr < mss {
-                    self.incr = mss;
-                }
-                self.incr += (mss * mss) / self.incr + (mss / 16);
-                if (u64::from(self.cwnd) + 1) * mss <= self.incr {
-                    // Cap bytes before converting the segment count to u16.
-                    let limit = u64::from(self.rmt_wnd) * mss;
-                    self.incr = self.incr.min(limit);
-                    let cwnd = self.incr.div_ceil(mss);
-                    self.cwnd = u16::try_from(cwnd).unwrap_or(self.rmt_wnd);
-                }
+            Command::Wask => {
+                trace!("input probe");
+                self.outgoing.tell_window();
             }
+            Command::Wins => trace!("input wins: {}", header.wnd),
         }
+    }
 
-        Ok(input_size - remaining.len())
+    /// Count fast ACKs and grow the congestion window once every segment
+    /// of the datagram is applied.
+    pub(super) fn finish(self, mss: usize) {
+        if let Some(latest) = self.latest {
+            self.outgoing.count_fast_acks(latest.sn, latest.ts);
+        }
+        if self.outgoing.unacknowledged().is_after(self.acknowledged) {
+            self.outgoing.grow_window(mss);
+        }
     }
 }

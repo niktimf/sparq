@@ -1,148 +1,199 @@
-use super::{timediff, KcpSegment, Session, KCP_RTO_MAX, KCP_THRESH_MIN};
+use log::debug;
+use sparq_wire::{Command, Header, Segment};
 
-// Each segment is prepared only when the writer reaches it. An I/O error
-// must leave later segments pending and skip the congestion window update.
+use super::datagram::Placement;
+use super::state::Session;
+use crate::outgoing::{SendBatch, Stamp};
+use crate::time::Tick;
+use crate::{Error, KcpResult};
+
 #[derive(Debug)]
-pub(super) struct SendBatch {
-    current: u32,
-    wnd: u16,
-    una: u32,
-    rx_rto: u32,
-    first_resend_ts: u32,
-    nodelay: bool,
-    fastlimit: u32,
-    fast_threshold: u32,
-    send_window: u16,
-    lost: bool,
-    fast_resent: bool,
+enum Scope {
+    AcksOnly,
+    Full,
 }
 
-impl SendBatch {
-    pub(super) fn prepare(&mut self, segment: &mut KcpSegment, timeouts: &mut u32) -> bool {
-        if segment.xmit == 0 {
-            segment.xmit = 1;
-            segment.rto = self.rx_rto;
-            segment.resendts = self.first_resend_ts;
-        } else if timediff(self.current, segment.resendts) >= 0 {
-            segment.xmit += 1;
-            *timeouts = timeouts.wrapping_add(1);
-            let backoff = if self.nodelay {
-                segment.rto / 2
-            } else {
-                segment.rto.max(self.rx_rto)
-            };
-            segment.rto = (segment.rto + backoff).min(KCP_RTO_MAX);
-            segment.resendts = self.current.wrapping_add(segment.rto);
-            self.lost = true;
-        } else if segment.fastack >= self.fast_threshold
-            && (segment.xmit <= self.fastlimit || self.fastlimit == 0)
-        {
-            segment.xmit += 1;
-            segment.fastack = 0;
-            segment.resendts = self.current.wrapping_add(segment.rto);
-            self.fast_resent = true;
-        } else {
-            return false;
-        }
-
-        segment.header.ts = self.current;
-        segment.header.wnd = self.wnd;
-        segment.header.una = self.una;
-        true
-    }
+// Work deferred until the current datagram has been written.
+#[derive(Debug)]
+enum Resume {
+    Ack {
+        index: usize,
+        scope: Scope,
+    },
+    Probe {
+        index: usize,
+        control: Segment<'static>,
+    },
+    Push(SendBatch),
+    Finish(SendBatch),
 }
 
-impl Session {
-    pub(super) fn flush_deadline(&self, current: u32) -> u32 {
-        // KCP resets the schedule after a clock jump of about ten seconds.
-        const CLOCK_JUMP_MS: i32 = 10_000;
-        let delta = timediff(current, self.ts_flush);
-        if !self.updated || !(-CLOCK_JUMP_MS..CLOCK_JUMP_MS).contains(&delta) {
-            current
-        } else {
-            self.ts_flush
+/// One send operation borrowing the session's output buffer.
+///
+/// Send each entire [datagram](Self::datagram) before calling
+/// [`advance`](Self::advance). On failure or cancellation, drop the flush.
+/// This stops preparation without rolling back timers or partial writes.
+///
+/// # Examples
+/// ```
+/// use sparq_core::Session;
+///
+/// let mut sender = Session::new(1);
+/// let mut peer = Session::new(1);
+/// sender.set_nodelay(true, 10, 0, true);
+/// sender.send(b"hello")?;
+///
+/// let mut flush = sender.update(0)?;
+/// while let Some(packet) = flush.datagram() {
+///     peer.input(packet)?;
+///     flush.advance()?;
+/// }
+/// assert_eq!(peer.peeksize()?, 5);
+/// # Ok::<(), sparq_core::Error>(())
+/// ```
+#[derive(Debug)]
+#[must_use = "write each datagram and advance after success"]
+pub struct Flush<'a> {
+    session: &'a mut Session,
+    resume: Option<Resume>,
+}
+
+impl<'a> Flush<'a> {
+    /// Flush if the clock reached the deadline, otherwise yield nothing.
+    pub(super) fn after(session: &'a mut Session, tick: Tick) -> KcpResult<Self> {
+        match tick {
+            Tick::Flush => Self::full(session),
+            Tick::Wait => Ok(Self {
+                session,
+                resume: None,
+            }),
         }
     }
 
-    pub(super) fn advance_clock(&mut self, current: u32) -> bool {
-        self.current = current;
-        let deadline = self.flush_deadline(current);
-        self.updated = true;
-        if timediff(current, deadline) < 0 {
-            return false;
-        }
-
-        self.ts_flush = deadline.wrapping_add(self.interval);
-        if timediff(current, self.ts_flush) >= 0 {
-            self.ts_flush = current.wrapping_add(self.interval);
-        }
-        true
+    /// Pending ACKs, window probes and data in order.
+    pub(super) fn full(session: &'a mut Session) -> KcpResult<Self> {
+        Self::start(session, Scope::Full)
     }
 
-    pub(super) fn begin_send(&mut self, wnd: u16) -> SendBatch {
-        let mut send_window = self.snd_wnd.min(self.rmt_wnd);
-        if !self.nocwnd {
-            send_window = send_window.min(self.cwnd);
-        }
+    /// Only datagrams that the next ACK would overflow.
+    pub(super) fn acks_only(session: &'a mut Session) -> KcpResult<Self> {
+        Self::start(session, Scope::AcksOnly)
+    }
 
-        let end = self.snd_una.wrapping_add(u32::from(send_window));
-        while timediff(self.snd_nxt, end) < 0 {
-            let Some(mut segment) = self.snd_queue.pop_front() else {
-                break;
-            };
-            segment.header.conv = self.conv;
-            segment.header.wnd = wnd;
-            segment.header.ts = self.current;
-            segment.header.sn = self.snd_nxt;
-            self.snd_nxt = self.snd_nxt.wrapping_add(1);
-            segment.header.una = self.rcv_nxt;
-            segment.resendts = self.current;
-            segment.rto = self.rx_rto;
-            segment.fastack = 0;
-            segment.xmit = 0;
-            self.snd_buf.push_back(segment);
-        }
+    /// Borrow the same datagram until the next [`advance`](Self::advance).
+    /// `None` ends this operation even if the session retained buffered ACKs.
+    pub fn datagram(&self) -> Option<&[u8]> {
+        self.resume.as_ref().map(|_| self.session.datagram.bytes())
+    }
 
-        let fast_threshold = if self.fastresend > 0 {
-            self.fastresend
-        } else {
-            u32::MAX
+    /// Confirm a successful write and prepare the next datagram.
+    /// This has no effect once [`datagram`](Self::datagram) returns `None`.
+    ///
+    /// # Errors
+    /// A segment whose payload exceeds the wire length field ends the flush.
+    pub fn advance(&mut self) -> KcpResult<()> {
+        let Some(resume) = self.resume.take() else {
+            return Ok(());
         };
-        SendBatch {
-            current: self.current,
-            wnd,
-            una: self.rcv_nxt,
-            rx_rto: self.rx_rto,
-            first_resend_ts: self.first_resend_ts(),
-            nodelay: self.nodelay,
-            fastlimit: self.fastlimit,
-            fast_threshold,
-            send_window,
-            lost: false,
-            fast_resent: false,
-        }
+        let session = &mut *self.session;
+        session.datagram.clear();
+        self.resume = match resume {
+            Resume::Ack { index, scope } => Self::fill_acks(session, index, scope)?,
+            Resume::Probe { index, control } => Self::fill_probes(session, index, control)?,
+            Resume::Push(batch) => Self::fill_data(session, batch)?,
+            Resume::Finish(batch) => {
+                let mss = session.datagram.mtu().mss();
+                session.outgoing.finish_send(batch, mss);
+                None
+            }
+        };
+        Ok(())
     }
 
-    pub(super) fn finish_send(&mut self, batch: SendBatch) {
-        let mss = self.mss as u64;
-        if batch.fast_resent {
-            let inflight = self.snd_nxt.wrapping_sub(self.snd_una);
-            self.ssthresh = (inflight as u16 / 2).max(KCP_THRESH_MIN);
-            self.cwnd = self
-                .ssthresh
-                .saturating_add(u16::try_from(batch.fast_threshold).unwrap_or(u16::MAX));
-            self.incr = u64::from(self.cwnd) * mss;
+    fn start(session: &'a mut Session, scope: Scope) -> KcpResult<Self> {
+        let resume = Self::fill_acks(session, 0, scope)?;
+        Ok(Self { session, resume })
+    }
+
+    // ACKs and window probes share this header and differ in the command,
+    // the echoed number and the time.
+    fn control_segment(session: &Session) -> KcpResult<Segment<'static>> {
+        if !session.clock.is_started() {
+            debug!("flush updated() must be called at least once");
+            return Err(Error::NeedUpdate);
         }
 
-        if batch.lost {
-            self.ssthresh = (batch.send_window / 2).max(KCP_THRESH_MIN);
-            self.cwnd = 1;
-            self.incr = mss;
-        }
+        let wnd = session.receiver.unused_window();
+        let una = session.receiver.next().get();
+        let header = Header {
+            conv: session.conversation.id(),
+            cmd: Command::Ack,
+            frg: 0,
+            wnd,
+            ts: 0,
+            sn: 0,
+            una,
+        };
+        Ok(Segment {
+            header,
+            payload: &[],
+        })
+    }
 
-        if self.cwnd < 1 {
-            self.cwnd = 1;
-            self.incr = mss;
+    fn fill_acks(session: &mut Session, start: usize, scope: Scope) -> KcpResult<Option<Resume>> {
+        let mut control = Self::control_segment(session)?;
+        for (index, ack) in session.receiver.acks().iter().enumerate().skip(start) {
+            control.header.sn = ack.sn.get();
+            control.header.ts = ack.ts.as_millis();
+            if session.datagram.push(&control)? == Placement::NextDatagram {
+                return Ok(Some(Resume::Ack { index, scope }));
+            }
+        }
+        session.receiver.clear_acks();
+        if matches!(scope, Scope::AcksOnly) {
+            return Ok(None);
+        }
+        session.outgoing.schedule_probe(session.clock.now());
+        // Both probes echo the last ACK's sequence number and timestamp.
+        Self::fill_probes(session, 0, control)
+    }
+
+    fn fill_probes(
+        session: &mut Session,
+        start: usize,
+        mut control: Segment<'static>,
+    ) -> KcpResult<Option<Resume>> {
+        for (index, command) in session.outgoing.probes().enumerate().skip(start) {
+            control.header.cmd = command;
+            if session.datagram.push(&control)? == Placement::NextDatagram {
+                return Ok(Some(Resume::Probe { index, control }));
+            }
+        }
+        session.outgoing.clear_probes();
+        let stamp = Stamp {
+            conv: control.header.conv,
+            now: session.clock.now(),
+            ts: session.clock.timestamp(),
+            window: control.header.wnd,
+            una: session.receiver.next(),
+        };
+        let batch = session.outgoing.begin_send(stamp);
+        Self::fill_data(session, batch)
+    }
+
+    fn fill_data(session: &mut Session, mut batch: SendBatch) -> KcpResult<Option<Resume>> {
+        while let Some(segment) = session.outgoing.next_due(&mut batch) {
+            if session.datagram.push(&segment)? == Placement::NextDatagram {
+                return Ok(Some(Resume::Push(batch)));
+            }
+            session.outgoing.sent(&mut batch);
+        }
+        if session.datagram.is_empty() {
+            let mss = session.datagram.mtu().mss();
+            session.outgoing.finish_send(batch, mss);
+            Ok(None)
+        } else {
+            Ok(Some(Resume::Finish(batch)))
         }
     }
 }

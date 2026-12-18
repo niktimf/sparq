@@ -23,6 +23,9 @@ pub enum Error {
     UserBufTooSmall,
 }
 
+/// Result of a KCP session operation.
+pub type KcpResult<T> = Result<T, Error>;
+
 impl From<sparq_wire::DecodeError> for Error {
     fn from(error: sparq_wire::DecodeError) -> Self {
         use sparq_wire::DecodeError;

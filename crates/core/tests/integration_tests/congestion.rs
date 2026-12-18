@@ -3,7 +3,7 @@ use rstest::rstest;
 use sparq_core::wire::KCP_OVERHEAD;
 use sparq_core::Session;
 
-use super::drain;
+use crate::support::drain;
 
 fn send_and_ack(sender: &mut Session, peer: &mut Session, messages: &[u8]) {
     for &byte in messages {

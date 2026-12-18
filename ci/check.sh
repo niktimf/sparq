@@ -18,5 +18,5 @@ check_features() {
 
 check_features --no-default-features
 check_features --features sparq/fastack-conserve
-check_features --features tokio
+check_features --features sparq/tokio
 check_features --all-features
