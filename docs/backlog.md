@@ -42,9 +42,8 @@
   структурированными полями. Это касается логов всего крейта.
 - Имя `UserBufTooBig` взято из C. В ошибке нет ни размера записи, ни
   предела, например `MessageTooLarge { len, limit }`.
-- Тексты логов из C есть и в `conversation.rs`, `datagram.rs`,
-  `flush.rs`, `input.rs`. `Mtu::try_from` пишет `debug!` только для одной
-  из двух причин отказа.
+- Тексты логов из C есть и в `datagram.rs`, `flush.rs`, `input.rs`.
+  `Mtu::try_from` пишет `debug!` только для одной из двух причин отказа.
 - `Error::InvalidSegmentDataSize(usize, usize)` хранит данные в
   безымянных полях. Какое число ожидалось, а какое пришло, видно только
   из текста сообщения. У `ConvInconsistent` поля уже названы: `expected`
@@ -94,7 +93,7 @@ C. С ней быстрый повтор считает только ACK сег�
 Записано 2026-12-18 при разборе `crates/core/src/session/state.rs`.
 
 - Имена из C: `snd_wnd`, `rcv_wnd`, `rmt_wnd`, `wait_snd`,
-  `set_rx_minrto`, `set_wndsize`, `peeksize`, `move_buf`, `input_conv`,
+  `set_rx_minrto`, `set_wndsize`, `peeksize`, `move_buf`,
   `set_maximum_resend_times`.
 - Особые значения аргументов. Ноль в `set_wndsize` оставляет окно
   прежним. Отрицательный `interval` в `set_nodelay` выбирает кратчайший
