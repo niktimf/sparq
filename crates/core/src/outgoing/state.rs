@@ -6,9 +6,9 @@ use sparq_wire::{Command, Segment};
 use super::batch::SendBatch;
 use super::congestion::CongestionWindow;
 use super::probe::WindowProbe;
-use super::queue::Sender;
 use super::rtt::RttEstimator;
-use super::segment::{OutgoingSegment, Round, Stamp, Transmission};
+use super::segment::{Round, Stamp, Transmission};
+use super::sender::Sender;
 use crate::incoming::Receiver;
 use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::{CongestionControl, FastResend, Latency, Mode, Settings};
@@ -27,6 +27,10 @@ enum Link {
 #[derive(Debug)]
 pub(crate) struct Outgoing {
     sender: Sender,
+    /// Most segments in flight that the application allows.
+    window: u16,
+    /// Receive window last advertised by the peer.
+    remote_window: u16,
     rtt: RttEstimator,
     congestion: CongestionWindow,
     probe: WindowProbe,
@@ -46,9 +50,10 @@ impl Outgoing {
 
     /// Number segments starting from `first`.
     pub(crate) fn new(first: SequenceNumber) -> Self {
-        let sender = Sender::new(first, Self::DEFAULT_WINDOW, Receiver::MIN_WINDOW);
         Self {
-            sender,
+            sender: Sender::new(first),
+            window: Self::DEFAULT_WINDOW,
+            remote_window: Receiver::MIN_WINDOW,
             rtt: RttEstimator::default(),
             congestion: CongestionWindow::default(),
             probe: WindowProbe::default(),
@@ -66,15 +71,15 @@ impl Outgoing {
     }
 
     pub(crate) fn window(&self) -> u16 {
-        self.sender.window()
+        self.window
     }
 
     pub(crate) fn set_window(&mut self, window: u16) {
-        self.sender.set_window(window);
+        self.window = window;
     }
 
     pub(crate) fn remote_window(&self) -> u16 {
-        self.sender.remote_window()
+        self.remote_window
     }
 
     /// Queued and unacknowledged segments.
@@ -124,7 +129,7 @@ impl Outgoing {
 
     /// Apply the window and the cumulative ACK of a received header.
     pub(crate) fn on_segment(&mut self, window: u16, una: SequenceNumber) {
-        self.sender.set_remote_window(window);
+        self.remote_window = window;
         self.sender.acknowledge_through(una);
     }
 
@@ -156,7 +161,7 @@ impl Outgoing {
 
     /// Grow the congestion window after the peer acknowledged new data.
     pub(crate) fn grow_window(&mut self, mss: usize) {
-        self.congestion = self.congestion.grow(self.sender.remote_window(), mss);
+        self.congestion = self.congestion.grow(self.remote_window, mss);
     }
 
     /// Report our receive window in the next flush.
@@ -176,7 +181,7 @@ impl Outgoing {
 
     /// Query a closed remote window with a growing wait.
     pub(crate) fn schedule_probe(&mut self, now: Moment) {
-        self.probe.schedule(now, self.sender.remote_window());
+        self.probe.schedule(now, self.remote_window);
     }
 
     /// Window probe commands to send in this order.
@@ -192,12 +197,12 @@ impl Outgoing {
     /// Number queued segments that fit the send window and fix the values
     /// shared by this flush.
     pub(crate) fn begin_send(&mut self, stamp: Stamp) -> SendBatch {
-        let limit = self.sender.window().min(self.sender.remote_window());
+        let limit = self.window.min(self.remote_window);
         let send_window = match self.congestion_control {
             CongestionControl::Enabled => limit.min(self.congestion.segments()),
             CongestionControl::Disabled => limit,
         };
-        self.sender.admit(send_window, stamp.conv);
+        self.sender.admit(send_window);
 
         let first_deadline = self.rtt.first_deadline(stamp.now, self.latency);
         let round = Round {
@@ -223,7 +228,9 @@ impl Outgoing {
                 index
             }
         };
-        self.sender.get(index).map(OutgoingSegment::as_segment)
+        self.sender
+            .get(index)
+            .map(|segment| segment.as_segment(batch.stamp()))
     }
 
     /// Record that the segment from [`Self::next_due`] is in a datagram.
@@ -241,7 +248,7 @@ impl Outgoing {
     /// Update the congestion window once every datagram of the flush is
     /// written.
     pub(crate) fn finish_send(&mut self, batch: SendBatch, mss: usize) {
-        let in_flight = self.sender.in_flight_count();
-        self.congestion = batch.finish(self.congestion, in_flight, mss);
+        let flight_size = self.sender.flight_size();
+        self.congestion = batch.finish(self.congestion, flight_size, mss);
     }
 }

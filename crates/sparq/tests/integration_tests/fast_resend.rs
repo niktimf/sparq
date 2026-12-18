@@ -18,15 +18,7 @@ fn acks_in_one_datagram_trigger_fast_resends_up_to_the_highest_eligible_number(
     #[case] normal: &[u32],
     #[case] conservative: &[u32],
 ) {
-    let out = Outbox::default();
-    let mut sut = Kcp::new_stream(7, out.clone());
-    sut.set_wndsize(1024, 1024);
-    sut.set_nodelay(true, 20, 1, true);
-    sut.set_mtu(256).unwrap();
-    // По 232 байта в каждом из четырёх сегментов.
-    sut.send(&[0x33; 4 * 232]).unwrap();
-    sut.update(1000).unwrap();
-    assert!(numbers(&out, PUSH) == [0, 1, 2, 3]);
+    let (mut sut, out) = four_segments_sent_at_1000();
     let datagram: Vec<u8> = acks.iter().flat_map(Segment::encode).collect();
 
     sut.input(&datagram).unwrap();
@@ -39,6 +31,17 @@ fn acks_in_one_datagram_trigger_fast_resends_up_to_the_highest_eligible_number(
     };
     check!(numbers(&out, PUSH) == expected);
     check!(sut.wait_snd() == 4 - acks.len());
+}
+
+#[test]
+fn an_ack_for_a_number_not_yet_sent_triggers_no_fast_resend() {
+    let (mut sut, out) = four_segments_sent_at_1000();
+
+    sut.input(&Segment::ack(4, 1001).encode()).unwrap();
+    sut.update(1020).unwrap();
+
+    check!(numbers(&out, PUSH).is_empty());
+    check!(sut.wait_snd() == 4);
 }
 
 #[rstest]
@@ -82,4 +85,18 @@ fn a_large_fast_resend_threshold_keeps_the_send_window_full_without_exceeding_it
     sut.input(&Segment::window(1024, 3).encode()).unwrap();
     sut.update(100).unwrap();
     check!(numbers(&out, PUSH) == [7]);
+}
+
+// Номера 0..=3 отправлены, быстрый повтор срабатывает после одного ACK.
+fn four_segments_sent_at_1000() -> (Kcp<Outbox>, Outbox) {
+    let out = Outbox::default();
+    let mut sut = Kcp::new_stream(7, out.clone());
+    sut.set_wndsize(1024, 1024);
+    sut.set_nodelay(true, 20, 1, true);
+    sut.set_mtu(256).unwrap();
+    // По 232 байта в каждом из четырёх сегментов.
+    sut.send(&[0x33; 4 * 232]).unwrap();
+    sut.update(1000).unwrap();
+    assert!(numbers(&out, PUSH) == [0, 1, 2, 3]);
+    (sut, out)
 }

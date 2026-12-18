@@ -1,0 +1,257 @@
+use std::collections::VecDeque;
+use std::fmt;
+
+use bytes::BytesMut;
+use log::{debug, trace};
+
+use super::segment::OutgoingSegment;
+use crate::incoming::Receiver;
+use crate::serial::{SequenceNumber, Timestamp};
+use crate::settings::Mode;
+use crate::{Error, KcpResult};
+
+/// Part of a message that waits for a sequence number.
+struct Queued {
+    /// Fragments that follow in the same message; zero for the last one
+    /// and in stream mode.
+    remaining: u8,
+    data: BytesMut,
+}
+
+/// Queues outgoing data and tracks segments until the peer acknowledges
+/// them.
+pub(crate) struct Sender {
+    queue: VecDeque<Queued>,
+    /// Numbered segments without an ACK, in the order of their numbers.
+    in_flight: VecDeque<OutgoingSegment>,
+    /// Number for the next segment taken from `queue`.
+    next: SequenceNumber,
+}
+
+impl fmt::Debug for Sender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sender")
+            .field("queue.len", &self.queue.len())
+            .field("in_flight.len", &self.in_flight.len())
+            .field("next", &self.next)
+            .finish()
+    }
+}
+
+impl Sender {
+    /// A message of more segments does not fit the smallest receive window.
+    const MAX_SEGMENTS: u16 = Receiver::MIN_WINDOW - 1;
+
+    pub(crate) fn new(next: SequenceNumber) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            in_flight: VecDeque::new(),
+            next,
+        }
+    }
+
+    /// Queued and unacknowledged segments.
+    pub(crate) fn waiting(&self) -> usize {
+        self.queue.len() + self.in_flight.len()
+    }
+
+    /// The oldest number the peer has not acknowledged cumulatively.
+    pub(crate) fn unacknowledged(&self) -> SequenceNumber {
+        self.in_flight
+            .front()
+            .map_or(self.next, OutgoingSegment::sn)
+    }
+
+    /// Numbers from [`Self::unacknowledged`] up to the next one, as
+    /// FlightSize in RFC 5681. Segments acknowledged out of order count
+    /// too.
+    pub(crate) fn flight_size(&self) -> u16 {
+        // `admit` numbers segments only up to a u16 window past the oldest
+        // unacknowledged one, and that one never moves back, so the size
+        // fits in u16.
+        let size = self.next.distance_from(self.unacknowledged());
+        u16::try_from(size).unwrap_or(u16::MAX)
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&OutgoingSegment> {
+        self.in_flight.get(index)
+    }
+
+    pub(crate) fn segments(&self) -> impl Iterator<Item = &OutgoingSegment> {
+        self.in_flight.iter()
+    }
+
+    pub(crate) fn segments_mut(&mut self) -> impl Iterator<Item = &mut OutgoingSegment> {
+        self.in_flight.iter_mut()
+    }
+
+    /// Split `data` into segments of at most `mss` bytes and return the
+    /// number of bytes accepted.
+    pub(crate) fn enqueue(&mut self, data: &[u8], mss: usize, mode: Mode) -> KcpResult<usize> {
+        match mode {
+            Mode::Message => self.enqueue_message(data, mss),
+            Mode::Stream => self.enqueue_stream(data, mss),
+        }
+    }
+
+    /// Number queued segments while they fit in `window` segments counted
+    /// from the oldest unacknowledged one.
+    pub(crate) fn admit(&mut self, window: u16) {
+        let end = self.unacknowledged().advance(window);
+        while self.next.is_before(end) {
+            let Some(queued) = self.queue.pop_front() else {
+                break;
+            };
+            let segment = OutgoingSegment::new(self.next, queued.remaining, queued.data);
+            self.in_flight.push_back(segment);
+            self.next = self.next.next();
+        }
+    }
+
+    /// Drop segments before `una`, which the peer has received.
+    pub(crate) fn acknowledge_through(&mut self, una: SequenceNumber) {
+        let received = self.count_before(una);
+        self.in_flight.drain(..received);
+    }
+
+    pub(crate) fn acknowledge(&mut self, sn: SequenceNumber) {
+        let index = self.count_before(sn);
+        if self
+            .in_flight
+            .get(index)
+            .is_some_and(|segment| segment.sn() == sn)
+        {
+            self.in_flight.remove(index);
+        }
+    }
+
+    /// Count the newest ACK of a datagram against every earlier segment.
+    pub(crate) fn count_fast_acks(&mut self, sn: SequenceNumber, ts: Timestamp) {
+        if !self.is_in_flight(sn) {
+            return;
+        }
+        let earlier = self.count_before(sn);
+        for segment in self.in_flight.range_mut(..earlier) {
+            segment.count_fast_ack(ts);
+        }
+    }
+
+    /// A message is queued whole or not at all.
+    fn enqueue_message(&mut self, data: &[u8], mss: usize) -> KcpResult<usize> {
+        let Some(count) = Self::segment_count(data.len(), mss) else {
+            return Err(Self::too_large(data.len(), mss));
+        };
+        // An empty message still has a PUSH header.
+        let parts = data.chunks(mss).chain(data.is_empty().then_some(data));
+        let queued = (0..count).rev().zip(parts).map(|(remaining, part)| Queued {
+            remaining,
+            data: BytesMut::from(part),
+        });
+        self.queue.extend(queued);
+        Ok(data.len())
+    }
+
+    /// A stream first fills the last queued segment. If the rest needs too
+    /// many segments, only the bytes added to that segment are accepted.
+    fn enqueue_stream(&mut self, data: &[u8], mss: usize) -> KcpResult<usize> {
+        let (filled, rest) = self.fill_last(data, mss);
+        if rest.is_empty() {
+            return Ok(filled);
+        }
+        if Self::segment_count(rest.len(), mss).is_none() {
+            return if filled > 0 {
+                Ok(filled)
+            } else {
+                Err(Self::too_large(rest.len(), mss))
+            };
+        }
+        let queued = rest.chunks(mss).map(|part| Queued {
+            remaining: 0,
+            data: BytesMut::from(part),
+        });
+        self.queue.extend(queued);
+        Ok(filled + rest.len())
+    }
+
+    /// Segments for `len` bytes, if a message of them fits the smallest
+    /// receive window. Zero bytes take one segment.
+    fn segment_count(len: usize, mss: usize) -> Option<u8> {
+        let count = len.div_ceil(mss).max(1);
+        u8::try_from(count)
+            .ok()
+            .filter(|&count| u16::from(count) <= Self::MAX_SEGMENTS)
+    }
+
+    fn too_large(len: usize, mss: usize) -> Error {
+        debug!("send bufsize={} mss={} too large", len, mss);
+        Error::UserBufTooBig
+    }
+
+    // In stream mode the last queued segment grows up to the MSS first.
+    fn fill_last<'a>(&mut self, data: &'a [u8], mss: usize) -> (usize, &'a [u8]) {
+        let Some(last) = self.queue.back_mut() else {
+            return (0, data);
+        };
+        let room = mss.saturating_sub(last.data.len());
+        let (head, rest) = data.split_at(room.min(data.len()));
+        trace!(
+            "send stream mss={} last length={} extend={}",
+            mss,
+            last.data.len(),
+            head.len()
+        );
+        last.data.extend_from_slice(head);
+        (head.len(), rest)
+    }
+
+    /// Whether `sn` is numbered and not acknowledged cumulatively.
+    fn is_in_flight(&self, sn: SequenceNumber) -> bool {
+        !sn.is_before(self.unacknowledged()) && sn.is_before(self.next)
+    }
+
+    /// Number of leading segments numbered before `sn`.
+    fn count_before(&self, sn: SequenceNumber) -> usize {
+        self.in_flight
+            .iter()
+            .take_while(|segment| sn.is_after(segment.sn()))
+            .count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use assert2::check;
+    use rstest::rstest;
+
+    use super::Sender;
+    use crate::serial::SequenceNumber;
+    use crate::settings::Mode;
+
+    const MSS: usize = 100;
+    const WINDOW: u16 = 32;
+
+    #[test]
+    fn an_empty_message_still_takes_a_segment() {
+        let mut sut = Sender::new(SequenceNumber::default());
+
+        let accepted = sut.enqueue(&[], MSS, Mode::Message);
+
+        check!(accepted == Ok(0));
+        check!(sut.waiting() == 1);
+    }
+
+    #[rstest]
+    fn the_flight_size_counts_segments_acknowledged_out_of_order(
+        #[values(0, u32::MAX - 1)] first: u32,
+    ) {
+        let first = SequenceNumber::from(first);
+        let mut sut = Sender::new(first);
+        sut.enqueue(&[0; 4 * MSS], MSS, Mode::Stream).unwrap();
+        sut.admit(WINDOW);
+
+        sut.acknowledge(first.next());
+
+        check!(sut.waiting() == 3);
+        check!(sut.flight_size() == 4);
+    }
+}

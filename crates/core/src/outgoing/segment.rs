@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use sparq_wire::{Header, Segment};
+use sparq_wire::{Command, Header, Segment};
 
 use super::rtt::RttEstimator;
 use crate::serial::{SequenceNumber, Timestamp};
@@ -42,6 +42,8 @@ pub(crate) struct Round {
 
 #[derive(Clone, Copy, Debug)]
 struct Timer {
+    /// Header time of the last transmission.
+    sent_at: Timestamp,
     deadline: Moment,
     timeout: Duration,
     attempts: u32,
@@ -57,7 +59,10 @@ enum State {
 
 /// A numbered PUSH that waits for its ACK.
 pub(crate) struct OutgoingSegment {
-    header: Header,
+    sn: SequenceNumber,
+    /// Fragments that follow in the same message; zero for the last one
+    /// and in stream mode.
+    remaining: u8,
     data: BytesMut,
     state: State,
 }
@@ -65,7 +70,8 @@ pub(crate) struct OutgoingSegment {
 impl fmt::Debug for OutgoingSegment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OutgoingSegment")
-            .field("header", &self.header)
+            .field("sn", &self.sn)
+            .field("remaining", &self.remaining)
             .field("data.len", &self.data.len())
             .field("state", &self.state)
             .finish()
@@ -76,16 +82,17 @@ impl OutgoingSegment {
     // ikcp.c IKCP_FASTACK_LIMIT: later transmissions wait for the timeout.
     const FAST_RESEND_LIMIT: u32 = 5;
 
-    pub(crate) fn new(header: Header, data: BytesMut) -> Self {
+    pub(crate) fn new(sn: SequenceNumber, remaining: u8, data: BytesMut) -> Self {
         Self {
-            header,
+            sn,
+            remaining,
             data,
             state: State::New,
         }
     }
 
     pub(crate) fn sn(&self) -> SequenceNumber {
-        SequenceNumber::from(self.header.sn)
+        self.sn
     }
 
     pub(crate) fn attempts(&self) -> u32 {
@@ -103,30 +110,41 @@ impl OutgoingSegment {
         }
     }
 
-    pub(crate) fn as_segment(&self) -> Segment<'_> {
+    /// The PUSH as written in the flush that `stamp` describes, after
+    /// [`Self::prepare`] in that flush.
+    pub(crate) fn as_segment(&self, stamp: &Stamp) -> Segment<'_> {
+        let header = Header {
+            conv: stamp.conv,
+            cmd: Command::Push,
+            frg: self.remaining,
+            wnd: stamp.window,
+            ts: stamp.ts.as_millis(),
+            sn: self.sn.get(),
+            una: stamp.una.get(),
+        };
         Segment {
-            header: self.header,
+            header,
             payload: &self.data,
         }
     }
 
     /// Count an ACK for a later segment sent at `acked_at`.
     pub(crate) fn count_fast_ack(&mut self, acked_at: Timestamp) {
-        let sent_at = Timestamp::from_millis(self.header.ts);
-        if FastResend::CONSERVE && acked_at.is_before(sent_at) {
+        let State::Sent(timer) = &mut self.state else {
+            return;
+        };
+        if FastResend::CONSERVE && acked_at.is_before(timer.sent_at) {
             return;
         }
-        if let State::Sent(timer) = &mut self.state {
-            timer.fast_acks = timer.fast_acks.wrapping_add(1);
-        }
+        timer.fast_acks = timer.fast_acks.wrapping_add(1);
     }
 
-    /// Start or restart the timer if the segment is due and stamp the
-    /// header for this round.
+    /// Start or restart the timer if the segment is due in this round.
     pub(crate) fn prepare(&mut self, round: &Round) -> Option<Transmission> {
         let (transmission, timer) = match self.state {
             State::New => {
                 let timer = Timer {
+                    sent_at: round.stamp.ts,
                     deadline: round.first_deadline,
                     timeout: round.timeout,
                     attempts: 1,
@@ -143,6 +161,7 @@ impl OutgoingSegment {
                 let deadline = round.stamp.now.after(timeout);
                 let attempts = timer.attempts.saturating_add(1);
                 let timer = Timer {
+                    sent_at: round.stamp.ts,
                     deadline,
                     timeout,
                     attempts,
@@ -160,6 +179,7 @@ impl OutgoingSegment {
                 let deadline = round.stamp.now.after(timer.timeout);
                 let attempts = timer.attempts.saturating_add(1);
                 let timer = Timer {
+                    sent_at: round.stamp.ts,
                     deadline,
                     attempts,
                     fast_acks: 0,
@@ -170,9 +190,6 @@ impl OutgoingSegment {
         };
 
         self.state = State::Sent(timer);
-        self.header.ts = round.stamp.ts.as_millis();
-        self.header.wnd = round.stamp.window;
-        self.header.una = round.stamp.una.get();
         Some(transmission)
     }
 }

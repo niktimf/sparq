@@ -4,9 +4,9 @@
 mod batch;
 mod congestion;
 mod probe;
-mod queue;
 mod rtt;
 mod segment;
+mod sender;
 mod state;
 
 pub(crate) use batch::SendBatch;

@@ -63,13 +63,13 @@ impl CongestionWindow {
         }
     }
 
-    /// The window after a fast resend: half the segments in flight plus the
+    /// The window after a fast resend: half the flight size plus the
     /// resend threshold.
-    pub(crate) fn after_fast_resend(in_flight: u16, resend: NonZeroU32, mss: usize) -> Self {
+    pub(crate) fn after_fast_resend(flight_size: u16, resend: NonZeroU32, mss: usize) -> Self {
         // The threshold counts ACKs and may exceed u16, but a window holds
         // at most u16::MAX segments, so the sum saturates there.
         let resend = u16::try_from(resend.get()).unwrap_or(u16::MAX);
-        let segments = Self::threshold(in_flight).saturating_add(resend);
+        let segments = Self::threshold(flight_size).saturating_add(resend);
         let bytes = Self::bytes(segments, Self::wide(mss));
         Self::Avoidance { segments, bytes }
     }
@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fast_resend_keeps_half_the_segments_in_flight_plus_the_threshold() {
+    fn a_fast_resend_keeps_half_the_flight_size_plus_the_threshold() {
         // 20 / 2 + 3 segments. The next ACK adds 76 + 62 bytes to 13 000.
         let window = CongestionWindow::after_fast_resend(20, RESEND, MSS);
 

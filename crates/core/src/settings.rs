@@ -10,16 +10,6 @@ pub(crate) enum Mode {
     Stream,
 }
 
-impl Mode {
-    /// Fragment count written to the header; a stream has no boundaries.
-    pub(crate) fn fragment_count(self, remaining: u8) -> u8 {
-        match self {
-            Self::Message => remaining,
-            Self::Stream => 0,
-        }
-    }
-}
-
 /// Retransmission timing. KCP calls the low-latency mode `nodelay`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Latency {

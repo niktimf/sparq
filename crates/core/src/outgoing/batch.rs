@@ -1,7 +1,7 @@
 use std::num::NonZeroU32;
 
 use super::congestion::CongestionWindow;
-use super::segment::{OutgoingSegment, Round, Transmission};
+use super::segment::{OutgoingSegment, Round, Stamp, Transmission};
 
 /// Change to the congestion window once a flush has finished.
 #[derive(Clone, Copy, Debug, Default)]
@@ -55,6 +55,11 @@ impl SendBatch {
         }
     }
 
+    /// What every PUSH of this flush carries.
+    pub(super) fn stamp(&self) -> &Stamp {
+        &self.round.stamp
+    }
+
     /// Index of the segment prepared but not yet written.
     pub(super) fn prepared(&self) -> Option<usize> {
         match self.position {
@@ -94,13 +99,13 @@ impl SendBatch {
     pub(super) fn finish(
         self,
         congestion: CongestionWindow,
-        in_flight: u16,
+        flight_size: u16,
         mss: usize,
     ) -> CongestionWindow {
         match self.outcome {
             WindowOutcome::Unchanged => congestion.opened(),
             WindowOutcome::FastResent { threshold } => {
-                CongestionWindow::after_fast_resend(in_flight, threshold, mss)
+                CongestionWindow::after_fast_resend(flight_size, threshold, mss)
             }
             WindowOutcome::Lost => CongestionWindow::after_timeout(self.send_window),
         }
