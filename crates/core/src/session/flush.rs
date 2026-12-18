@@ -169,7 +169,7 @@ impl<'a> Flush<'a> {
                 return Ok(Some(Resume::Probe { index, control }));
             }
         }
-        session.outgoing.clear_probes();
+        session.outgoing.probes_sent();
         let stamp = Stamp {
             conv: control.header.conv,
             now: session.clock.now(),

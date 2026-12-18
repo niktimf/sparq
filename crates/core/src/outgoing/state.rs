@@ -184,8 +184,9 @@ impl Outgoing {
         self.probe.commands()
     }
 
-    pub(crate) fn clear_probes(&mut self) {
-        self.probe.clear();
+    /// The commands from [`Self::probes`] are in a datagram.
+    pub(crate) fn probes_sent(&mut self) {
+        self.probe.sent();
     }
 
     /// Number queued segments that fit the send window and fix the values
