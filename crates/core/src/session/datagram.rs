@@ -1,7 +1,6 @@
 use std::fmt;
 
 use bytes::BytesMut;
-use log::debug;
 use sparq_wire::{Segment, KCP_OVERHEAD};
 
 use crate::{Error, KcpResult};
@@ -40,7 +39,6 @@ impl TryFrom<usize> for Mtu {
     /// `isize::MAX` bytes.
     fn try_from(bytes: usize) -> KcpResult<Self> {
         if bytes < Self::MIN || bytes < KCP_OVERHEAD {
-            debug!("set_mtu mtu={} invalid", bytes);
             return Err(Error::MtuTooSmall {
                 mtu: bytes,
                 min: Self::MIN,

@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use bytes::BufMut;
-use log::{debug, trace};
 use sparq_wire::Segment;
+use tracing::trace;
 
 use crate::serial::{SequenceNumber, Timestamp};
 use crate::{Error, KcpResult};
@@ -171,7 +171,6 @@ impl Receiver {
     pub(crate) fn recv(&mut self, buf: &mut [u8]) -> KcpResult<usize> {
         let size = self.peek_size()?;
         let Some(message) = buf.get_mut(..size) else {
-            debug!("recv peeksize={} bufsize={} too small", size, buf.len());
             return Err(Error::BufferTooSmall {
                 needed: size,
                 available: buf.len(),
@@ -184,7 +183,7 @@ impl Receiver {
 
     pub(crate) fn recv_owned(&mut self) -> KcpResult<Box<[u8]>> {
         if let Some(fragment) = self.ready.pop_front_if(|first| first.remaining == 0) {
-            trace!("recv sn={}", fragment.sn.get());
+            trace!(sn = fragment.sn.get(), "fragment delivered");
             self.move_ready();
             return Ok(fragment.data);
         }
@@ -201,7 +200,7 @@ impl Receiver {
         let count = self.message_fragments();
         for fragment in self.ready.drain(..count) {
             message.put_slice(&fragment.data);
-            trace!("recv sn={}", fragment.sn.get());
+            trace!(sn = fragment.sn.get(), "fragment delivered");
         }
 
         self.move_ready();

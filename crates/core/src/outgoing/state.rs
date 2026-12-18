@@ -1,8 +1,8 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use log::trace;
 use sparq_wire::{Command, Segment};
+use tracing::trace;
 
 use super::batch::SendBatch;
 use super::congestion::CongestionWindow;
@@ -148,10 +148,10 @@ impl Outgoing {
         }
         self.sender.acknowledge(sn);
         trace!(
-            "input ack: sn={} rtt={} rto={}",
-            sn.get(),
-            now.delta_since(ts),
-            self.rtt.timeout().as_millis()
+            sn = sn.get(),
+            rtt_ms = now.delta_since(ts),
+            timeout = ?self.rtt.timeout(),
+            "ack received"
         );
     }
 

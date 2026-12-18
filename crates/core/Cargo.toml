@@ -8,12 +8,13 @@ edition.workspace = true
 
 [features]
 fastack-conserve = []
+log = ["tracing/log"]
 
 [dependencies]
 sparq-wire = { path = "../wire", version = "0.6.0" }
 bytes.workspace = true
-log.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

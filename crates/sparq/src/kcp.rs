@@ -14,7 +14,7 @@ struct TraceWriter<'a, O>(&'a mut O);
 
 impl<O: Write> Write for TraceWriter<'_, O> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        log::trace!("[RO] {} bytes", data.len());
+        tracing::trace!(len = data.len(), "datagram write");
         self.0.write(data)
     }
 

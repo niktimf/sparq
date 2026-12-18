@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-use log::{debug, trace};
 use sparq_wire::{decode, get_conv, Command, Segment, KCP_OVERHEAD};
+use tracing::trace;
 
 use super::conversation::ConversationId;
 use crate::incoming::Receiver;
@@ -43,13 +43,8 @@ impl<'d> Segments<'d> {
     /// Returns [`Error::TruncatedHeader`] for a datagram shorter than one
     /// header.
     pub(super) fn new(data: &'d [u8]) -> KcpResult<Self> {
-        trace!("[RI] {} bytes", data.len());
+        trace!(len = data.len(), "datagram received");
         if data.len() < KCP_OVERHEAD {
-            debug!(
-                "input bufsize={} too small, at least {}",
-                data.len(),
-                KCP_OVERHEAD
-            );
             return Err(Error::TruncatedHeader { len: data.len() });
         }
         Ok(Self { data, rest: data })
@@ -70,11 +65,9 @@ impl<'d> Segments<'d> {
         // A foreign ID takes precedence over command and length errors.
         let found = ConversationId::from(get_conv(self.rest));
         if found != expected {
-            debug!("input conv={found} expected conv={expected} not match");
             return Err(Error::ConversationMismatch { expected, found });
         }
-        let (segment, rest) = decode(self.rest)
-            .inspect_err(|err| debug!("input bufsize={} {err}", self.data.len()))?;
+        let (segment, rest) = decode(self.rest)?;
         self.rest = rest;
         Ok(Some(segment))
     }
@@ -128,14 +121,14 @@ impl<'s> Input<'s> {
                 self.latest = Some(self.latest.map_or(ack, |known| known.update(ack)));
             }
             Command::Push => {
-                trace!("input psh: sn={} ts={}", header.sn, header.ts);
+                trace!(sn = header.sn, ts = header.ts, "push received");
                 self.receiver.accept(segment);
             }
             Command::Wask => {
-                trace!("input probe");
+                trace!("window query received");
                 self.outgoing.tell_window();
             }
-            Command::Wins => trace!("input wins: {}", header.wnd),
+            Command::Wins => trace!(window = header.wnd, "window report received"),
         }
     }
 

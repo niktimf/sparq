@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use bytes::BytesMut;
-use log::{debug, trace};
+use tracing::trace;
 
 use super::segment::OutgoingSegment;
 use crate::incoming::Receiver;
@@ -184,7 +184,6 @@ impl Sender {
     }
 
     fn too_large(len: usize, mss: usize) -> Error {
-        debug!("send bufsize={} mss={} too large", len, mss);
         let limit = usize::from(Self::MAX_SEGMENTS).saturating_mul(mss);
         Error::MessageTooLarge { len, limit }
     }
@@ -197,10 +196,10 @@ impl Sender {
         let room = mss.saturating_sub(last.data.len());
         let (head, rest) = data.split_at(room.min(data.len()));
         trace!(
-            "send stream mss={} last length={} extend={}",
             mss,
-            last.data.len(),
-            head.len()
+            len = last.data.len(),
+            added = head.len(),
+            "stream write extends the last segment"
         );
         last.data.extend_from_slice(head);
         (head.len(), rest)

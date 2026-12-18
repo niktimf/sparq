@@ -1,4 +1,3 @@
-use log::debug;
 use sparq_wire::{Command, Header, Segment};
 
 use super::conversation::ConversationId;
@@ -159,7 +158,6 @@ impl<'a> Flush<'a> {
 
     fn control(session: &Session) -> KcpResult<Control> {
         if !session.clock.is_started() {
-            debug!("flush updated() must be called at least once");
             return Err(Error::NeedUpdate);
         }
         let window = session.receiver.unused_window();
