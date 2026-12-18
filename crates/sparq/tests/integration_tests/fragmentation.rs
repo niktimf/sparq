@@ -4,6 +4,7 @@ use sparq::{ConversationId, Error, Kcp};
 
 use crate::support::outbox::Outbox;
 use crate::support::payload::payload;
+use crate::support::sessions::session;
 
 // Размеры из сравнения реализаций KCP в docs/kcp-comparison.md.
 const MTU: usize = 256;
@@ -70,6 +71,30 @@ fn an_incomplete_message_waits_for_its_last_fragment() {
     bob.input(last).unwrap();
     read_after_short_buffer(&mut bob, &message);
     assert!(let Err(Error::RecvQueueEmpty) = bob.recv(&mut [0; MTU]));
+}
+
+#[test]
+fn owned_messages_wait_for_all_fragments_and_keep_their_boundaries() {
+    let (mut sender, out) = session();
+    let (mut sut, _) = session();
+    sender.set_mtu(MTU).unwrap();
+    sender.set_nodelay(true, 20, 0, true);
+    let message = payload(MSS + 1);
+    sender.send(&message).unwrap();
+    sender.send(b"end").unwrap();
+    sender.update(0).unwrap();
+    let packets = out.take();
+    assert!(let [first, last] = packets.as_slice());
+
+    sut.input(first).unwrap();
+    assert!(let Err(Error::ExpectingFragment) = sut.recv_owned());
+    sut.input(last).unwrap();
+    let assembled = sut.recv_owned().unwrap();
+    let single = sut.recv_owned().unwrap();
+
+    check!(*assembled == message[..]);
+    check!(&*single == b"end");
+    check!(let Err(Error::RecvQueueEmpty) = sut.recv_owned());
 }
 
 #[rstest]

@@ -203,13 +203,28 @@ impl Session {
     /// If the message is incomplete, the queue is empty, or `buf` is too
     /// small, the receive queue remains unchanged.
     pub fn recv(&mut self, buf: &mut [u8]) -> KcpResult<usize> {
+        self.receive(|receiver| receiver.recv(buf))
+    }
+
+    /// Take ownership of the next message. If it fits in one fragment,
+    /// its buffer is returned without copying. Multiple fragments are
+    /// joined in one allocation.
+    ///
+    /// # Errors
+    /// Returns an error without consuming any fragments if the queue is
+    /// empty or the message is incomplete.
+    pub fn recv_owned(&mut self) -> KcpResult<Box<[u8]>> {
+        self.receive(Receiver::recv_owned)
+    }
+
+    fn receive<T>(&mut self, read: impl FnOnce(&mut Receiver) -> KcpResult<T>) -> KcpResult<T> {
         let was_full = self.receiver.is_full();
-        let size = self.receiver.recv(buf)?;
+        let result = read(&mut self.receiver)?;
         // Tell the peer that a previously full window has reopened.
         if was_full && !self.receiver.is_full() {
             self.outgoing.tell_window();
         }
-        Ok(size)
+        Ok(result)
     }
 
     /// Return the size of the next message in bytes without consuming it.

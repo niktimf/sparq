@@ -168,20 +168,38 @@ impl Receiver {
     /// Copy the next message into `buf`. On error `ready` stays unchanged.
     pub(crate) fn recv(&mut self, buf: &mut [u8]) -> KcpResult<usize> {
         let size = self.peek_size()?;
-        let Some(mut message) = buf.get_mut(..size) else {
+        let Some(message) = buf.get_mut(..size) else {
             debug!("recv peeksize={} bufsize={} too small", size, buf.len());
             return Err(Error::UserBufTooSmall);
         };
 
+        self.copy_message(message);
+        Ok(size)
+    }
+
+    pub(crate) fn recv_owned(&mut self) -> KcpResult<Box<[u8]>> {
+        if let Some(fragment) = self.ready.pop_front_if(|first| first.remaining == 0) {
+            trace!("recv sn={}", fragment.sn.get());
+            self.move_ready();
+            return Ok(fragment.data);
+        }
+
+        let size = self.peek_size()?;
+        let mut message = Vec::with_capacity(size);
+        self.copy_message(&mut message);
+        let data = message.into_boxed_slice();
+        Ok(data)
+    }
+
+    // Both callers reserve enough space for the entire message.
+    fn copy_message(&mut self, mut message: impl BufMut) {
         let count = self.message_fragments();
         for fragment in self.ready.drain(..count) {
-            // `message` holds `size` bytes, the sum of these fragments.
             message.put_slice(&fragment.data);
             trace!("recv sn={}", fragment.sn.get());
         }
 
         self.move_ready();
-        Ok(size)
     }
 
     // A message ends at the first fragment with nothing remaining. A peer

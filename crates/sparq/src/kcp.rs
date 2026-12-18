@@ -66,6 +66,17 @@ impl<Output> Kcp<Output> {
         self.session.recv(buf).map_err(Error::from)
     }
 
+    /// Takes ownership of the next message. If it fits in one fragment,
+    /// its buffer is returned without copying. Multiple fragments are
+    /// joined in one allocation.
+    ///
+    /// # Errors
+    /// Returns an error without consuming any fragments if the queue is
+    /// empty or the message is incomplete.
+    pub fn recv_owned(&mut self) -> KcpResult<Box<[u8]>> {
+        self.session.recv_owned().map_err(Error::from)
+    }
+
     /// Returns the next message size in bytes without consuming it.
     pub fn peeksize(&self) -> KcpResult<usize> {
         self.session.peeksize().map_err(Error::from)
