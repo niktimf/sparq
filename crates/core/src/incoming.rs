@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
 use log::{debug, trace};
 use sparq_wire::Segment;
 
@@ -28,7 +28,8 @@ pub(crate) struct Receiver {
     /// First sequence number not yet moved to `ready`.
     next: SequenceNumber,
     window: u16,
-    /// Segments after a gap, ordered by sequence number.
+    /// Segments after a gap, ordered by sequence number. All of them lie
+    /// less than a `u16` window past `next`.
     out_of_order: VecDeque<Fragment>,
     /// Contiguous segments for the application, at most `window` of them.
     ready: VecDeque<Fragment>,
@@ -75,6 +76,8 @@ impl Receiver {
 
     /// Free space in `ready`, advertised to the peer.
     pub(crate) fn unused_window(&self) -> u16 {
+        // `ready` grows only while it holds fewer than `window` segments,
+        // so its length fits in u16.
         let used = u16::try_from(self.ready.len()).unwrap_or(u16::MAX);
         self.window.saturating_sub(used)
     }
@@ -103,17 +106,14 @@ impl Receiver {
             return;
         }
 
-        // The last fragment not after `sn` is either a duplicate or the
-        // one to insert behind.
-        let found = self
+        // Offsets from `next` keep the order of the numbers.
+        let next = self.next;
+        let place = self
             .out_of_order
-            .iter()
-            .rposition(|fragment| !sn.is_before(fragment.sn));
-        let duplicate = found
-            .and_then(|index| self.out_of_order.get(index))
-            .is_some_and(|fragment| fragment.sn == sn);
-        if !duplicate {
-            let index = found.map_or(0, |index| index + 1);
+            .binary_search_by_key(&sn.distance_from(next), |fragment| {
+                fragment.sn.distance_from(next)
+            });
+        if let Err(index) = place {
             let data = BytesMut::from(segment.payload);
             let fragment = Fragment {
                 sn,
@@ -158,18 +158,15 @@ impl Receiver {
     /// Copy the next message into `buf`. On error `ready` stays unchanged.
     pub(crate) fn recv(&mut self, buf: &mut [u8]) -> KcpResult<usize> {
         let size = self.peek_size()?;
-        let Some(message) = buf.get_mut(..size) else {
+        let Some(mut message) = buf.get_mut(..size) else {
             debug!("recv peeksize={} bufsize={} too small", size, buf.len());
             return Err(Error::UserBufTooSmall);
         };
 
         let count = self.message_fragments();
-        let mut rest = message;
         for fragment in self.ready.drain(..count) {
-            // peek_size summed the lengths of these fragments.
-            let (part, tail) = rest.split_at_mut(fragment.data.len());
-            part.copy_from_slice(&fragment.data);
-            rest = tail;
+            // `message` holds `size` bytes, the sum of these fragments.
+            message.put_slice(&fragment.data);
             trace!("recv sn={}", fragment.sn.get());
         }
 
