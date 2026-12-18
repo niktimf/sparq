@@ -114,25 +114,32 @@ fn a_foreign_conversation_takes_precedence_over_bad_length_and_command() {
 }
 
 #[test]
-fn the_current_conversation_keeps_the_session_waiting_for_a_new_one() {
-    let (mut sut, _) = session();
-    sut.input_conv();
+fn conversation_zero_rejects_a_foreign_first_segment() {
+    let mut sut = Kcp::<Outbox>::default();
 
-    sut.input(&Segment::window(1024, 0).encode()).unwrap();
+    let result = sut.input(&Segment::window(1024, 0).encode());
 
-    assert!(sut.waiting_conv());
+    assert!(let Err(Error::ConvInconsistent { expected, found }) = result);
+    check!(expected == ConversationId::new(0));
+    check!(found == ConversationId::new(7));
+    check!(sut.conversation_id() == ConversationId::new(0));
 }
 
 #[test]
-fn a_new_conversation_is_adopted_before_length_and_command_checks() {
+fn a_foreign_second_segment_preserves_the_conversation_and_first_message() {
     let (mut sut, _) = session();
-    sut.input_conv();
+    let mut foreign = Segment::push(1, b"bad");
+    foreign.conv = u32::MAX;
+    let datagram = [Segment::push(0, b"good").encode(), foreign.encode()].concat();
 
-    let result = sut.input(&malformed_foreign_segment());
+    let result = sut.input(&datagram);
 
-    check!(let Err(Error::InvalidSegmentDataSize(3, 2)) = result);
-    check!(sut.conv() == ConversationId::new(8));
-    check!(!sut.waiting_conv());
+    assert!(let Err(Error::ConvInconsistent { expected, found }) = result);
+    check!(expected == ConversationId::new(7));
+    check!(found == ConversationId::new(u32::MAX));
+    check!(sut.conversation_id() == ConversationId::new(7));
+    expect_message(&mut sut, b"good");
+    expect_empty(&mut sut);
 }
 
 #[test]
@@ -185,16 +192,19 @@ proptest! {
     }
 
     #[test]
-    fn arbitrary_datagrams_do_not_stop_updates(
+    fn arbitrary_datagrams_preserve_the_conversation_and_allow_updates(
+        id in number(),
         start in number(),
         datagram in vec(any::<u8>(), 0..=256),
     ) {
-        let mut sut = Kcp::new(ConversationId::new(7), Outbox::default());
+        let id = ConversationId::new(id);
+        let mut sut = Kcp::new(id, Outbox::default());
         sut.set_nodelay(true, 20, 0, true);
         sut.update(start).unwrap();
 
         let _ = sut.input(&datagram);
 
+        prop_assert!(sut.conversation_id() == id);
         let now = start.wrapping_add(20);
         prop_assert!(sut.update(now).is_ok());
         let delay = sut.check(now);

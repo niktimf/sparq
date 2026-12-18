@@ -17,7 +17,7 @@ fn the_default_session_queues_separate_messages_on_conversation_zero() {
     sut.send(b"A").unwrap();
     sut.send(b"B").unwrap();
 
-    check!(sut.conv() == ConversationId::new(0));
+    check!(sut.conversation_id() == ConversationId::new(0));
     check!(!sut.is_stream());
     check!(sut.wait_snd() == 2);
     check!(sut.mtu() == 1400);

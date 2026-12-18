@@ -43,16 +43,16 @@ impl<Output> Debug for Kcp<Output> {
 
 impl<Output> Kcp<Output> {
     /// Creates a message-mode session that writes datagrams to `output`.
-    /// Both endpoints must use the same conversation ID (`conv`).
-    pub fn new(conv: ConversationId, output: Output) -> Self {
-        let session = Session::new(conv);
+    /// Both endpoints must use the same conversation ID.
+    pub fn new(conversation_id: ConversationId, output: Output) -> Self {
+        let session = Session::new(conversation_id);
         Self { session, output }
     }
 
     /// Creates a stream-mode session that writes datagrams to `output`.
-    /// Both endpoints must use the same conversation ID (`conv`).
-    pub fn new_stream(conv: ConversationId, output: Output) -> Self {
-        let session = Session::new_stream(conv);
+    /// Both endpoints must use the same conversation ID.
+    pub fn new_stream(conversation_id: ConversationId, output: Output) -> Self {
+        let session = Session::new_stream(conversation_id);
         Self { session, output }
     }
 
@@ -84,28 +84,10 @@ impl<Output> Kcp<Output> {
         self.session.send(buf).map_err(Error::from)
     }
 
-    /// Adopts the first different conversation ID seen by [`Self::input`].
+    /// Returns the ID fixed at session creation.
     #[inline]
-    pub fn input_conv(&mut self) {
-        self.session.input_conv();
-    }
-
-    /// Returns whether the session is waiting for a different conversation ID.
-    #[inline]
-    pub fn waiting_conv(&self) -> bool {
-        self.session.waiting_conv()
-    }
-
-    /// Sets the conversation ID.
-    #[inline]
-    pub fn set_conv(&mut self, conv: ConversationId) {
-        self.session.set_conv(conv);
-    }
-
-    /// Returns the conversation ID.
-    #[inline]
-    pub fn conv(&self) -> ConversationId {
-        self.session.conv()
+    pub fn conversation_id(&self) -> ConversationId {
+        self.session.conversation_id()
     }
 
     /// Processes an incoming datagram and returns the number of bytes parsed.

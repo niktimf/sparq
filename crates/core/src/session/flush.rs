@@ -160,7 +160,7 @@ impl<'a> Flush<'a> {
         }
         let window = session.receiver.unused_window();
         Ok(Control {
-            conv: session.conversation.id(),
+            conv: session.conversation_id(),
             window,
             una: session.receiver.next(),
         })

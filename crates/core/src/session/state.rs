@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use sparq_wire::KCP_OVERHEAD;
 
-use super::conversation::{Conversation, ConversationId};
+use super::conversation::ConversationId;
 use super::datagram::{Datagram, Mtu};
 use super::flush::Flush;
 use super::input::{Input, Segments};
@@ -19,7 +19,7 @@ use crate::KcpResult;
 /// ID zero and preserves message boundaries.
 #[derive(Debug)]
 pub struct Session {
-    pub(super) conversation: Conversation,
+    conversation_id: ConversationId,
     mode: Mode,
     pub(super) clock: Clock,
     pub(super) outgoing: Outgoing,
@@ -35,38 +35,19 @@ impl Default for Session {
 
 impl Session {
     /// Create a session that preserves message boundaries.
-    pub fn new(conv: ConversationId) -> Self {
-        Self::with_mode(conv, Mode::Message)
+    pub fn new(conversation_id: ConversationId) -> Self {
+        Self::with_mode(conversation_id, Mode::Message)
     }
 
     /// Create a byte stream session that can combine consecutive writes.
-    pub fn new_stream(conv: ConversationId) -> Self {
-        Self::with_mode(conv, Mode::Stream)
+    pub fn new_stream(conversation_id: ConversationId) -> Self {
+        Self::with_mode(conversation_id, Mode::Stream)
     }
 
-    /// Replace the conversation ID.
+    /// The conversation ID stays fixed for the lifetime of the session.
     #[inline]
-    pub fn set_conv(&mut self, conv: ConversationId) {
-        self.conversation.set_id(conv);
-    }
-
-    /// The conversation ID.
-    #[inline]
-    pub fn conv(&self) -> ConversationId {
-        self.conversation.id()
-    }
-
-    /// Accept the next different conversation ID in a complete header.
-    /// The change takes effect even if decoding that segment later fails.
-    #[inline]
-    pub fn input_conv(&mut self) {
-        self.conversation.accept_next();
-    }
-
-    /// Whether a different conversation ID is expected.
-    #[inline]
-    pub fn waiting_conv(&self) -> bool {
-        self.conversation.is_waiting()
+    pub fn conversation_id(&self) -> ConversationId {
+        self.conversation_id
     }
 
     /// Change the maximum transmission unit in bytes (default 1400).
@@ -250,7 +231,7 @@ impl Session {
         let mss = self.mss();
         let mut segments = Segments::new(buf)?;
         let mut input = Input::new(&mut self.outgoing, &mut self.receiver, &self.clock);
-        while let Some(segment) = segments.next_segment(&mut self.conversation)? {
+        while let Some(segment) = segments.next_segment(self.conversation_id)? {
             input.apply(segment);
         }
         input.finish(mss);
@@ -320,10 +301,10 @@ impl Session {
         now.checked_add(wait).unwrap_or(now)
     }
 
-    fn with_mode(conv: ConversationId, mode: Mode) -> Self {
+    fn with_mode(conversation_id: ConversationId, mode: Mode) -> Self {
         let first = SequenceNumber::default();
         Self {
-            conversation: Conversation::new(conv),
+            conversation_id,
             mode,
             clock: Clock::default(),
             outgoing: Outgoing::new(first),

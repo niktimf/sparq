@@ -3,7 +3,7 @@ use std::time::Duration;
 use log::{debug, trace};
 use sparq_wire::{decode, get_conv, Command, Segment, KCP_OVERHEAD};
 
-use super::conversation::{Conversation, ConversationId};
+use super::conversation::ConversationId;
 use crate::incoming::Receiver;
 use crate::outgoing::Outgoing;
 use crate::serial::{SequenceNumber, Timestamp};
@@ -55,22 +55,24 @@ impl<'d> Segments<'d> {
         Ok(Self { data, rest: data })
     }
 
-    /// Decode the next segment of `conversation`. A trailing partial
-    /// header ends the datagram.
+    /// Decode the next segment. A trailing partial header ends the datagram.
     ///
     /// # Errors
     /// An unexpected conversation ID, invalid segment length or unknown
     /// command.
     pub(super) fn next_segment(
         &mut self,
-        conversation: &mut Conversation,
+        expected: ConversationId,
     ) -> KcpResult<Option<Segment<'d>>> {
         if self.rest.len() < KCP_OVERHEAD {
             return Ok(None);
         }
-        // A new conversation takes effect even if decoding later fails.
-        let id = ConversationId::from(get_conv(self.rest));
-        conversation.check(id)?;
+        // A foreign ID takes precedence over command and length errors.
+        let found = ConversationId::from(get_conv(self.rest));
+        if found != expected {
+            debug!("input conv={found} expected conv={expected} not match");
+            return Err(Error::ConvInconsistent { expected, found });
+        }
         let (segment, rest) = decode(self.rest)
             .inspect_err(|err| debug!("input bufsize={} {err}", self.data.len()))?;
         self.rest = rest;
