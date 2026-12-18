@@ -46,6 +46,13 @@ impl Segment {
         }
     }
 
+    pub(crate) fn fragment(sn: u32, frg: u8, data: &[u8]) -> Self {
+        Self {
+            frg,
+            ..Self::push(sn, data)
+        }
+    }
+
     pub(crate) fn ack(sn: u32, ts: u32) -> Self {
         Self {
             cmd: ACK,

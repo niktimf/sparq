@@ -34,7 +34,8 @@ pub enum Error {
     IncompleteMessage,
     #[error("unknown command {0}")]
     UnknownCommand(u8),
-    /// A message must fit in 127 segments.
+    /// Sending allows up to 127 segments per message. Receiving an owned
+    /// message requires its bytes to fit in one allocation.
     #[error("message of {len} bytes exceeds the limit of {limit}")]
     MessageTooLarge { len: usize, limit: usize },
     #[error("message of {needed} bytes does not fit a buffer of {available}")]

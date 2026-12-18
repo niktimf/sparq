@@ -26,6 +26,11 @@ impl From<Segment<'_>> for Fragment {
     }
 }
 
+struct MessageSize {
+    bytes: usize,
+    fragments: usize,
+}
+
 /// Sequence number and send time echoed back to the peer in an ACK.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingAck {
@@ -153,32 +158,46 @@ impl Receiver {
     }
 
     pub(crate) fn peek_size(&self) -> KcpResult<usize> {
-        let first = self.ready.front().ok_or(Error::NoMessage)?;
+        self.message_size().map(|size| size.bytes)
+    }
+
+    fn message_size(&self) -> KcpResult<MessageSize> {
+        let mut fragments = self.ready.iter();
+        let first = fragments.next().ok_or(Error::NoMessage)?;
+        let mut size = MessageSize {
+            bytes: first.data.len(),
+            fragments: 1,
+        };
+        if first.remaining == 0 {
+            return Ok(size);
+        }
         if self.ready.len() <= usize::from(first.remaining) {
             return Err(Error::IncompleteMessage);
         }
 
-        let size = self
-            .ready
-            .iter()
-            .take(self.message_fragments())
-            .map(|fragment| fragment.data.len())
-            .sum();
+        // Inconsistent counts still end at the first zero or the queue end.
+        for fragment in fragments {
+            size.bytes += fragment.data.len();
+            size.fragments += 1;
+            if fragment.remaining == 0 {
+                break;
+            }
+        }
         Ok(size)
     }
 
     /// Copy the next message into `buf`. On error `ready` stays unchanged.
     pub(crate) fn recv(&mut self, buf: &mut [u8]) -> KcpResult<usize> {
-        let size = self.peek_size()?;
-        let Some(message) = buf.get_mut(..size) else {
+        let size = self.message_size()?;
+        let Some(message) = buf.get_mut(..size.bytes) else {
             return Err(Error::BufferTooSmall {
-                needed: size,
+                needed: size.bytes,
                 available: buf.len(),
             });
         };
 
-        self.copy_message(message);
-        Ok(size)
+        self.copy_message(message, size.fragments);
+        Ok(size.bytes)
     }
 
     pub(crate) fn recv_owned(&mut self) -> KcpResult<Box<[u8]>> {
@@ -188,30 +207,27 @@ impl Receiver {
             return Ok(fragment.data);
         }
 
-        let size = self.peek_size()?;
-        let mut message = Vec::with_capacity(size);
-        self.copy_message(&mut message);
+        let size = self.message_size()?;
+        let limit = isize::MAX.cast_unsigned();
+        if size.bytes > limit {
+            return Err(Error::MessageTooLarge {
+                len: size.bytes,
+                limit,
+            });
+        }
+        let mut message = Vec::with_capacity(size.bytes);
+        self.copy_message(&mut message, size.fragments);
         let data = message.into_boxed_slice();
         Ok(data)
     }
 
     // Both callers reserve enough space for the entire message.
-    fn copy_message(&mut self, mut message: impl BufMut) {
-        let count = self.message_fragments();
+    fn copy_message(&mut self, mut message: impl BufMut, count: usize) {
         for fragment in self.ready.drain(..count) {
             message.put_slice(&fragment.data);
             trace!(sn = fragment.sn.get(), "fragment delivered");
         }
 
         self.move_ready();
-    }
-
-    // A message ends at the first fragment with nothing remaining. A peer
-    // may send inconsistent counts, so the queue end also ends it.
-    fn message_fragments(&self) -> usize {
-        self.ready
-            .iter()
-            .position(|fragment| fragment.remaining == 0)
-            .map_or(self.ready.len(), |last| last + 1)
     }
 }

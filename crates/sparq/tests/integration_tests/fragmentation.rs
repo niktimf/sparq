@@ -4,6 +4,7 @@ use sparq::{ConversationId, Error, Kcp};
 
 use crate::support::outbox::Outbox;
 use crate::support::payload::payload;
+use crate::support::segment::Segment;
 use crate::support::sessions::{low_latency, session};
 
 // Размеры из сравнения реализаций KCP в docs/kcp-comparison.md.
@@ -97,6 +98,37 @@ fn owned_messages_wait_for_all_fragments_and_keep_their_boundaries() {
     check!(*assembled == message[..]);
     check!(&*single == b"end");
     check!(let Err(Error::NoMessage) = sut.recv_owned());
+}
+
+#[test]
+fn an_early_end_marker_still_waits_for_the_announced_fragment_count() {
+    let (mut sut, _) = session();
+    sut.input(&Segment::fragment(0, 2, b"A").encode()).unwrap();
+    sut.input(&Segment::push(1, b"B").encode()).unwrap();
+
+    assert!(let Err(Error::IncompleteMessage) = sut.recv_owned());
+    sut.input(&Segment::push(2, b"C").encode()).unwrap();
+
+    read_after_short_buffer(&mut sut, b"AB");
+    assert!(&*sut.recv_owned().unwrap() == b"C");
+}
+
+#[rstest]
+#[case::first_zero(0)]
+#[case::queue_end(1)]
+fn an_understated_fragment_count_does_not_truncate_the_message(#[case] last: u8) {
+    let (mut sut, _) = session();
+    sut.input(&Segment::fragment(0, 1, b"A").encode()).unwrap();
+    sut.input(&Segment::fragment(1, 1, b"BC").encode()).unwrap();
+    sut.input(&Segment::fragment(2, last, b"D").encode())
+        .unwrap();
+
+    let size = sut.next_message_len().unwrap();
+    let message = sut.recv_owned().unwrap();
+
+    check!(size == 4);
+    check!(&*message == b"ABCD");
+    check!(let Err(Error::NoMessage) = sut.next_message_len());
 }
 
 #[rstest]

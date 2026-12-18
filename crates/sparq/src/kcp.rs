@@ -68,7 +68,7 @@ impl<Output> Kcp<Output> {
     ///
     /// # Errors
     /// Returns an error without consuming any fragments if the queue is
-    /// empty or the message is incomplete.
+    /// empty, the message is incomplete, or its size exceeds `isize::MAX`.
     pub fn recv_owned(&mut self) -> KcpResult<Box<[u8]>> {
         self.session.recv_owned().map_err(Error::from)
     }
