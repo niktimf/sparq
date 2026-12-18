@@ -1,6 +1,7 @@
 use std::num::{NonZeroU16, NonZeroU32};
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use sparq_wire::KCP_OVERHEAD;
 
 use super::conversation::ConversationId;
@@ -183,6 +184,25 @@ impl Session {
     pub fn send(&mut self, buf: &[u8]) -> KcpResult<usize> {
         let mss = self.mss();
         self.outgoing.enqueue(buf, mss, self.mode)
+    }
+
+    /// Queues a prefix of `data`, removes it and returns its length.
+    /// New segments take ownership of the bytes. In stream mode, filling
+    /// the last queued segment copies bytes and may be the only progress.
+    /// After a short write, retry the remaining bytes in smaller chunks.
+    /// Empty input queues one empty message in message mode and does
+    /// nothing in stream mode.
+    ///
+    /// Fragments can share the entire allocation until the last ACK.
+    /// Prefer [`Self::send`] to reuse the buffer or avoid retaining unused
+    /// capacity.
+    ///
+    /// # Errors
+    /// If the write needs 128 or more new segments and no bytes fit,
+    /// `MessageTooLarge` leaves both `data` and the queue unchanged.
+    pub fn send_buffer(&mut self, data: &mut BytesMut) -> KcpResult<usize> {
+        let mss = self.mss();
+        self.outgoing.enqueue_buffer(data, mss, self.mode)
     }
 
     /// Copy the next message into `buf` and return its size in bytes.

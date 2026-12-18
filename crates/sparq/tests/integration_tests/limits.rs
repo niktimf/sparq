@@ -1,8 +1,9 @@
 use assert2::{assert, check};
+use bytes::BytesMut;
 use rstest::rstest;
 use sparq::{ConversationId, Error, Kcp, Latency, KCP_OVERHEAD};
 
-use crate::support::expect::one_packet;
+use crate::support::expect::{expect_empty, expect_message, one_packet};
 use crate::support::outbox::Outbox;
 use crate::support::payload::payload;
 use crate::support::sessions::{low_latency, stream, widen_windows};
@@ -74,4 +75,86 @@ fn a_stream_accepts_only_the_prefix_when_the_rest_needs_128_segments() {
     check!(sut.pending_segments() == 1);
     let packet = one_packet(&out);
     check!(&packet[KCP_OVERHEAD..] == [b"A".as_slice(), &data[..231]].concat());
+}
+
+#[rstest]
+#[case::empty(0)]
+#[case::one_segment(MSS)]
+#[case::split(MSS + 1)]
+#[case::maximum(127 * MSS)]
+fn a_message_consumes_the_entire_buffer_and_arrives_once(#[case] len: usize) {
+    let (mut sut, out) = sender(Kcp::new);
+    let (mut peer, _) = sender(Kcp::new);
+    let data = payload(len);
+    let mut buffer = BytesMut::from(data.as_slice());
+
+    let accepted = sut.send_buffer(&mut buffer).unwrap();
+
+    check!(accepted == len);
+    check!(buffer.is_empty());
+    sut.update(0).unwrap();
+    for datagram in out.take() {
+        peer.input(&datagram).unwrap();
+    }
+    expect_message(&mut peer, &data);
+    expect_empty(&mut peer);
+}
+
+#[test]
+fn a_stream_fills_the_last_segment_before_splitting_the_remaining_buffer() {
+    let (mut sut, out) = stream(Latency::Low);
+    sut.send(b"A").unwrap();
+    let data = payload(2 * MSS);
+    let mut buffer = BytesMut::from(data.as_slice());
+
+    let accepted = sut.send_buffer(&mut buffer).unwrap();
+    sut.update(0).unwrap();
+
+    check!(accepted == data.len());
+    check!(buffer.is_empty());
+    let packets = out.take();
+    assert!(let [first, second, third] = packets.as_slice());
+    check!(&first[KCP_OVERHEAD..] == [b"A".as_slice(), &data[..231]].concat());
+    check!(second[KCP_OVERHEAD..] == data[231..231 + MSS]);
+    check!(third[KCP_OVERHEAD..] == data[231 + MSS..]);
+}
+
+#[track_caller]
+fn expect_rejected_buffer(sut: &mut Kcp<Outbox>, buffer: &mut BytesMut, expected: &[u8]) {
+    let result = sut.send_buffer(buffer);
+
+    assert!(let Err(Error::MessageTooLarge { len, limit }) = result);
+    check!(len == expected.len());
+    check!(limit == 127 * MSS);
+    check!(&buffer[..] == expected);
+    check!(sut.pending_segments() == 1);
+}
+
+#[test]
+fn an_oversized_message_leaves_the_buffer_and_previous_message_intact() {
+    let (mut sut, out) = sender(Kcp::new);
+    sut.send(b"A").unwrap();
+    let data = payload(127 * MSS + 1);
+    let mut buffer = BytesMut::from(data.as_slice());
+
+    expect_rejected_buffer(&mut sut, &mut buffer, &data);
+
+    sut.update(0).unwrap();
+    check!(&one_packet(&out)[KCP_OVERHEAD..] == b"A");
+}
+
+#[test]
+fn retrying_an_oversized_stream_suffix_keeps_the_buffer_and_queued_prefix() {
+    let (mut sut, out) = stream(Latency::Low);
+    sut.send(b"A").unwrap();
+    let data = payload(231 + 127 * MSS + 1);
+    let mut buffer = BytesMut::from(data.as_slice());
+
+    let accepted = sut.send_buffer(&mut buffer).unwrap();
+    assert!(accepted == 231);
+    assert!(buffer[..] == data[231..]);
+    expect_rejected_buffer(&mut sut, &mut buffer, &data[231..]);
+
+    sut.update(0).unwrap();
+    check!(&one_packet(&out)[KCP_OVERHEAD..] == [b"A".as_slice(), &data[..231]].concat());
 }

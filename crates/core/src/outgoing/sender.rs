@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::fmt;
+use std::mem;
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use tracing::trace;
 
 use super::segment::OutgoingSegment;
@@ -87,11 +88,30 @@ impl Sender {
 
     /// Split `data` into segments of at most `mss` bytes and return the
     /// number of bytes accepted.
-    pub(crate) fn enqueue(&mut self, data: &[u8], mss: usize, mode: Mode) -> KcpResult<usize> {
-        match mode {
-            Mode::Message => self.enqueue_message(data, mss),
-            Mode::Stream => self.enqueue_stream(data, mss),
-        }
+    pub(crate) fn enqueue(&mut self, mut data: &[u8], mss: usize, mode: Mode) -> KcpResult<usize> {
+        self.enqueue_with(&mut data, mss, mode, |data, len| {
+            let part = BytesMut::from(&data[..len]);
+            data.advance(len);
+            part
+        })
+    }
+
+    pub(crate) fn enqueue_buffer(
+        &mut self,
+        data: &mut BytesMut,
+        mss: usize,
+        mode: Mode,
+    ) -> KcpResult<usize> {
+        self.enqueue_with(data, mss, mode, |data, len| {
+            if len == 0 {
+                BytesMut::new()
+            } else if len == data.len() {
+                // Splitting the whole buffer would add a reference count.
+                mem::take(data)
+            } else {
+                data.split_to(len)
+            }
+        })
     }
 
     /// Number queued segments while the flight size stays below `window`.
@@ -137,41 +157,43 @@ impl Sender {
         }
     }
 
-    /// A message is queued whole or not at all.
-    fn enqueue_message(&mut self, data: &[u8], mss: usize) -> KcpResult<usize> {
-        let Some(count) = Self::segment_count(data.len(), mss) else {
-            return Err(Self::too_large(data.len(), mss));
-        };
-        // An empty message still has a PUSH header.
-        let parts = data.chunks(mss).chain(data.is_empty().then_some(data));
-        let queued = (0..count).rev().zip(parts).map(|(remaining, part)| Queued {
-            remaining,
-            data: BytesMut::from(part),
-        });
-        self.queue.extend(queued);
-        Ok(data.len())
-    }
-
-    /// A stream first fills the last queued segment. If the rest needs too
-    /// many segments, only the bytes added to that segment are accepted.
-    fn enqueue_stream(&mut self, data: &[u8], mss: usize) -> KcpResult<usize> {
-        let (filled, rest) = self.fill_last(data, mss);
-        if rest.is_empty() {
-            return Ok(filled);
+    // A stream may accept just the bytes that fill the last segment.
+    // A message always needs a new segment, even when empty.
+    fn enqueue_with<B: Buf + AsRef<[u8]>>(
+        &mut self,
+        data: &mut B,
+        mss: usize,
+        mode: Mode,
+        take: impl Fn(&mut B, usize) -> BytesMut,
+    ) -> KcpResult<usize> {
+        let len = data.remaining();
+        if mode == Mode::Stream {
+            let filled = self.fill_last(data.as_ref(), mss);
+            data.advance(filled);
+            if !data.has_remaining() {
+                return Ok(filled);
+            }
         }
-        if Self::segment_count(rest.len(), mss).is_none() {
+
+        let Some(count) = Self::segment_count(data.remaining(), mss) else {
+            let filled = len - data.remaining();
             return if filled > 0 {
                 Ok(filled)
             } else {
-                Err(Self::too_large(rest.len(), mss))
+                Err(Self::too_large(len, mss))
             };
-        }
-        let queued = rest.chunks(mss).map(|part| Queued {
-            remaining: 0,
-            data: BytesMut::from(part),
+        };
+        let queued = (0..count).rev().map(|remaining| {
+            let remaining = match mode {
+                Mode::Message => remaining,
+                Mode::Stream => 0,
+            };
+            let size = data.remaining().min(mss);
+            let data = take(data, size);
+            Queued { remaining, data }
         });
         self.queue.extend(queued);
-        Ok(filled + rest.len())
+        Ok(len)
     }
 
     /// Segments for `len` bytes, if a message of them fits the smallest
@@ -189,12 +211,12 @@ impl Sender {
     }
 
     // In stream mode the last queued segment grows up to the MSS first.
-    fn fill_last<'a>(&mut self, data: &'a [u8], mss: usize) -> (usize, &'a [u8]) {
+    fn fill_last(&mut self, data: &[u8], mss: usize) -> usize {
         let Some(last) = self.queue.back_mut() else {
-            return (0, data);
+            return 0;
         };
         let room = mss.saturating_sub(last.data.len());
-        let (head, rest) = data.split_at(room.min(data.len()));
+        let head = &data[..room.min(data.len())];
         trace!(
             mss,
             len = last.data.len(),
@@ -202,7 +224,7 @@ impl Sender {
             "stream write extends the last segment"
         );
         last.data.extend_from_slice(head);
-        (head.len(), rest)
+        head.len()
     }
 
     /// Whether `sn` is numbered and not acknowledged cumulatively.

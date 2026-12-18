@@ -1,6 +1,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use bytes::BytesMut;
 use sparq_wire::{Command, Segment};
 use tracing::trace;
 
@@ -69,6 +70,15 @@ impl Outgoing {
 
     pub(crate) fn enqueue(&mut self, data: &[u8], mss: usize, mode: Mode) -> KcpResult<usize> {
         self.sender.enqueue(data, mss, mode)
+    }
+
+    pub(crate) fn enqueue_buffer(
+        &mut self,
+        data: &mut BytesMut,
+        mss: usize,
+        mode: Mode,
+    ) -> KcpResult<usize> {
+        self.sender.enqueue_buffer(data, mss, mode)
     }
 
     pub(crate) fn window(&self) -> u16 {
