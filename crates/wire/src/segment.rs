@@ -78,7 +78,7 @@ impl Segment<'_> {
 /// ```
 pub fn decode(mut input: &[u8]) -> Result<(Segment<'_>, &[u8]), DecodeError> {
     if input.len() < KCP_OVERHEAD {
-        return Err(DecodeError::InvalidSegmentSize(input.len()));
+        return Err(DecodeError::TruncatedHeader { len: input.len() });
     }
 
     let conv = input.get_u32_le();
@@ -92,7 +92,10 @@ pub fn decode(mut input: &[u8]) -> Result<(Segment<'_>, &[u8]), DecodeError> {
 
     let (payload, rest) = input
         .split_at_checked(len)
-        .ok_or(DecodeError::InvalidSegmentDataSize(len, input.len()))?;
+        .ok_or(DecodeError::TruncatedPayload {
+            declared: len,
+            available: input.len(),
+        })?;
     let cmd = Command::try_from(cmd)?;
     let header = Header {
         conv,

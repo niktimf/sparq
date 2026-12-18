@@ -31,6 +31,6 @@ impl TryFrom<u8> for Command {
         Self::ALL
             .into_iter()
             .find(|&command| u8::from(command) == value)
-            .ok_or(DecodeError::UnsupportedCmd(value))
+            .ok_or(DecodeError::UnknownCommand(value))
     }
 }

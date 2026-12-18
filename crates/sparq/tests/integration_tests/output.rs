@@ -29,16 +29,29 @@ fn the_default_session_queues_separate_messages_on_conversation_zero() {
 #[case::empty(0)]
 #[case::header_only(KCP_OVERHEAD)]
 #[case::below_minimum(49)]
-#[cfg_attr(target_pointer_width = "64", case::mss_exceeds_u32(KCP_OVERHEAD + (1usize << 32)))]
-#[cfg_attr(target_pointer_width = "32", case::buffer_exceeds_isize(1usize << 30))]
-#[case::unrepresentable_buffer(usize::MAX)]
-fn a_rejected_mtu_leaves_the_previous_limits_in_force(#[case] mtu: usize) {
+fn a_too_small_mtu_leaves_the_previous_limits_in_force(#[case] mtu: usize) {
     let (mut sut, _) = session();
     sut.set_mtu(256).unwrap();
 
     let result = sut.set_mtu(mtu);
 
-    assert!(let Err(Error::InvalidMtu(rejected)) = result);
+    assert!(let Err(Error::MtuTooSmall { mtu: rejected, min: 50 }) = result);
+    check!(rejected == mtu);
+    check!(sut.mtu() == 256);
+    check!(sut.mss() == 232);
+}
+
+#[rstest]
+#[cfg_attr(target_pointer_width = "64", case::mss_exceeds_u32(KCP_OVERHEAD + (1usize << 32)))]
+#[cfg_attr(target_pointer_width = "32", case::buffer_exceeds_isize(1usize << 30))]
+#[case::unrepresentable_buffer(usize::MAX)]
+fn a_too_large_mtu_leaves_the_previous_limits_in_force(#[case] mtu: usize) {
+    let (mut sut, _) = session();
+    sut.set_mtu(256).unwrap();
+
+    let result = sut.set_mtu(mtu);
+
+    assert!(let Err(Error::MtuTooLarge { mtu: rejected }) = result);
     check!(rejected == mtu);
     check!(sut.mtu() == 256);
     check!(sut.mss() == 232);

@@ -48,6 +48,6 @@ pub(crate) fn read_all(receiver: &mut Session, expected: usize) -> Vec<u8> {
             buffer[..count].to_vec()
         })
         .collect();
-    assert!(let Err(Error::RecvQueueEmpty) = receiver.recv(&mut buffer));
+    assert!(let Err(Error::NoMessage) = receiver.recv(&mut buffer));
     data
 }

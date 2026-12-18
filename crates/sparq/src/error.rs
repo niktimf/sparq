@@ -6,17 +6,20 @@ use sparq_core::{wire, ConversationId, Error as CoreError};
 /// KCP protocol errors
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("conv inconsistent, expected {expected}, found {found}")]
-    ConvInconsistent {
+    #[error("conversation ID mismatch: expected {expected}, found {found}")]
+    ConversationMismatch {
         expected: ConversationId,
         found: ConversationId,
     },
-    #[error("invalid mtu {0}")]
-    InvalidMtu(usize),
-    #[error("invalid segment size {0}")]
-    InvalidSegmentSize(usize),
-    #[error("invalid segment data size, expected {0}, found {1}")]
-    InvalidSegmentDataSize(usize, usize),
+    #[error("MTU of {mtu} bytes is below the minimum of {min}")]
+    MtuTooSmall { mtu: usize, min: usize },
+    /// The payload length or the send buffer for this MTU does not fit.
+    #[error("MTU of {mtu} bytes is too large")]
+    MtuTooLarge { mtu: usize },
+    #[error("datagram of {len} bytes is shorter than a segment header")]
+    TruncatedHeader { len: usize },
+    #[error("segment declares {declared} payload bytes, {available} remain")]
+    TruncatedPayload { declared: usize, available: usize },
     #[error("{0}")]
     IoError(
         #[from]
@@ -25,35 +28,46 @@ pub enum Error {
     ),
     #[error("need to call update() once")]
     NeedUpdate,
-    #[error("recv queue is empty")]
-    RecvQueueEmpty,
-    #[error("expecting fragment")]
-    ExpectingFragment,
-    #[error("command {0} is not supported")]
-    UnsupportedCmd(u8),
-    #[error("user's send buffer is too big")]
-    UserBufTooBig,
-    #[error("user's recv buffer is too small")]
-    UserBufTooSmall,
+    #[error("no message to receive")]
+    NoMessage,
+    #[error("the next message is missing fragments")]
+    IncompleteMessage,
+    #[error("unknown command {0}")]
+    UnknownCommand(u8),
+    /// A message must fit in 127 segments.
+    #[error("message of {len} bytes exceeds the limit of {limit}")]
+    MessageTooLarge { len: usize, limit: usize },
+    #[error("message of {needed} bytes does not fit a buffer of {available}")]
+    BufferTooSmall { needed: usize, available: usize },
+    #[error("payload of {len} bytes does not fit the length field")]
+    PayloadTooLarge { len: usize },
 }
 
 impl From<CoreError> for Error {
     fn from(error: CoreError) -> Self {
         match error {
-            CoreError::ConvInconsistent { expected, found } => {
-                Self::ConvInconsistent { expected, found }
+            CoreError::ConversationMismatch { expected, found } => {
+                Self::ConversationMismatch { expected, found }
             }
-            CoreError::InvalidMtu(mtu) => Self::InvalidMtu(mtu),
-            CoreError::InvalidSegmentSize(size) => Self::InvalidSegmentSize(size),
-            CoreError::InvalidSegmentDataSize(expected, actual) => {
-                Self::InvalidSegmentDataSize(expected, actual)
-            }
+            CoreError::MtuTooSmall { mtu, min } => Self::MtuTooSmall { mtu, min },
+            CoreError::MtuTooLarge { mtu } => Self::MtuTooLarge { mtu },
+            CoreError::TruncatedHeader { len } => Self::TruncatedHeader { len },
+            CoreError::TruncatedPayload {
+                declared,
+                available,
+            } => Self::TruncatedPayload {
+                declared,
+                available,
+            },
             CoreError::NeedUpdate => Self::NeedUpdate,
-            CoreError::RecvQueueEmpty => Self::RecvQueueEmpty,
-            CoreError::ExpectingFragment => Self::ExpectingFragment,
-            CoreError::UnsupportedCmd(cmd) => Self::UnsupportedCmd(cmd),
-            CoreError::UserBufTooBig => Self::UserBufTooBig,
-            CoreError::UserBufTooSmall => Self::UserBufTooSmall,
+            CoreError::NoMessage => Self::NoMessage,
+            CoreError::IncompleteMessage => Self::IncompleteMessage,
+            CoreError::UnknownCommand(command) => Self::UnknownCommand(command),
+            CoreError::MessageTooLarge { len, limit } => Self::MessageTooLarge { len, limit },
+            CoreError::BufferTooSmall { needed, available } => {
+                Self::BufferTooSmall { needed, available }
+            }
+            CoreError::PayloadTooLarge { len } => Self::PayloadTooLarge { len },
         }
     }
 }
@@ -80,17 +94,18 @@ where
 impl From<Error> for io::Error {
     fn from(err: Error) -> io::Error {
         let kind = match err {
-            Error::ConvInconsistent { .. } => ErrorKind::Other,
-            Error::InvalidMtu(..) => ErrorKind::Other,
-            Error::InvalidSegmentSize(..) => ErrorKind::Other,
-            Error::InvalidSegmentDataSize(..) => ErrorKind::Other,
             Error::IoError(err) => return err,
-            Error::NeedUpdate => ErrorKind::Other,
-            Error::RecvQueueEmpty => ErrorKind::WouldBlock,
-            Error::ExpectingFragment => ErrorKind::WouldBlock,
-            Error::UnsupportedCmd(..) => ErrorKind::Other,
-            Error::UserBufTooBig => ErrorKind::Other,
-            Error::UserBufTooSmall => ErrorKind::Other,
+            Error::NoMessage | Error::IncompleteMessage => ErrorKind::WouldBlock,
+            Error::ConversationMismatch { .. }
+            | Error::MtuTooSmall { .. }
+            | Error::MtuTooLarge { .. }
+            | Error::TruncatedHeader { .. }
+            | Error::TruncatedPayload { .. }
+            | Error::NeedUpdate
+            | Error::UnknownCommand(..)
+            | Error::MessageTooLarge { .. }
+            | Error::BufferTooSmall { .. }
+            | Error::PayloadTooLarge { .. } => ErrorKind::Other,
         };
 
         make_io_error(kind, err)

@@ -12,7 +12,7 @@ pub(crate) fn one_packet(output: &Outbox) -> Vec<u8> {
 
 #[track_caller]
 pub(crate) fn expect_empty(peer: &mut Kcp<Outbox>) {
-    assert!(let Err(Error::RecvQueueEmpty) = peer.recv(&mut []));
+    assert!(let Err(Error::NoMessage) = peer.recv(&mut []));
 }
 
 #[track_caller]

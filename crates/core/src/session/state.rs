@@ -53,11 +53,12 @@ impl Session {
     /// Change the maximum transmission unit in bytes (default 1400).
     ///
     /// # Errors
-    /// Returns [`Error::InvalidMtu`](crate::Error::InvalidMtu) if the MTU is
-    /// below 50 bytes or the maximum payload length exceeds `u32::MAX`.
-    /// On 32-bit targets, sparq still rejects an MTU if
-    /// `3 * (mtu + KCP_OVERHEAD)` exceeds `isize::MAX`. The buffer size
-    /// formula came from kcp 0.6.0. sparq added the check.
+    /// Returns [`Error::MtuTooSmall`](crate::Error::MtuTooSmall) if the MTU
+    /// is below 50 bytes and
+    /// [`Error::MtuTooLarge`](crate::Error::MtuTooLarge) if the maximum
+    /// payload length exceeds `u32::MAX`. On 32-bit targets, sparq also
+    /// rejects an MTU if `3 * (mtu + KCP_OVERHEAD)` exceeds `isize::MAX`.
+    /// The buffer size formula came from kcp 0.6.0. sparq added the check.
     pub fn set_mtu(&mut self, mtu: usize) -> KcpResult<()> {
         let mtu = Mtu::try_from(mtu)?;
         self.datagram.set_mtu(mtu);
@@ -185,8 +186,8 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UserBufTooBig`](crate::Error::UserBufTooBig) if the
-    /// write needs 128 or more new segments and no bytes were accepted.
+    /// Returns [`Error::MessageTooLarge`](crate::Error::MessageTooLarge) if
+    /// the write needs 128 or more new segments and no bytes were accepted.
     pub fn send(&mut self, buf: &[u8]) -> KcpResult<usize> {
         let mss = self.mss();
         self.outgoing.enqueue(buf, mss, self.mode)
@@ -230,10 +231,9 @@ impl Session {
     /// Return the size of the next message in bytes without consuming it.
     ///
     /// # Errors
-    /// Returns [`Error::RecvQueueEmpty`](crate::Error::RecvQueueEmpty) for an
-    /// empty queue or
-    /// [`Error::ExpectingFragment`](crate::Error::ExpectingFragment) while
-    /// more fragments are needed.
+    /// Returns [`Error::NoMessage`](crate::Error::NoMessage) for an empty
+    /// queue or [`Error::IncompleteMessage`](crate::Error::IncompleteMessage)
+    /// while more fragments are needed.
     pub fn peeksize(&self) -> KcpResult<usize> {
         self.receiver.peek_size()
     }

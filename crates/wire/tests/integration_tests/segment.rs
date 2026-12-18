@@ -69,7 +69,7 @@ fn a_header_without_payload_is_a_complete_segment(#[case] code: u8, #[case] cmd:
 fn an_incomplete_header_reports_the_input_size(#[case] size: usize) {
     let result = decode(&PUSH[..size]);
 
-    assert!(let Err(DecodeError::InvalidSegmentSize(actual)) = result);
+    assert!(let Err(DecodeError::TruncatedHeader { len: actual }) = result);
     assert!(actual == size);
 }
 
@@ -83,8 +83,8 @@ fn missing_payload_takes_precedence_over_an_unknown_command(#[case] declared: u3
 
     let result = decode(&datagram);
 
-    assert!(let Err(DecodeError::InvalidSegmentDataSize(expected, 2)) = result);
-    assert!(expected == usize::try_from(declared).unwrap());
+    assert!(let Err(DecodeError::TruncatedPayload { declared: reported, available: 2 }) = result);
+    assert!(reported == usize::try_from(declared).unwrap());
 }
 
 #[rstest]
@@ -96,7 +96,7 @@ fn an_unsupported_command_reports_its_original_byte(#[case] code: u8) {
 
     let result = decode(&datagram);
 
-    assert!(let Err(DecodeError::UnsupportedCmd(actual)) = result);
+    assert!(let Err(DecodeError::UnknownCommand(actual)) = result);
     assert!(actual == code);
 }
 

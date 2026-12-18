@@ -32,7 +32,7 @@ fn a_foreign_conversation_is_rejected_without_disrupting_delivery() {
 
     let error = reject_then_receive(&foreign.encode());
 
-    assert!(let Error::ConvInconsistent { expected, found } = error);
+    assert!(let Error::ConversationMismatch { expected, found } = error);
     check!(expected == ConversationId::new(7));
     check!(found == ConversationId::new(8));
 }
@@ -44,14 +44,14 @@ fn an_unknown_command_is_rejected_without_disrupting_delivery() {
 
     let error = reject_then_receive(&unknown.encode());
 
-    assert!(let Error::UnsupportedCmd(0) = error);
+    assert!(let Error::UnknownCommand(0) = error);
 }
 
 #[test]
 fn a_short_header_is_rejected_without_disrupting_delivery() {
     let error = reject_then_receive(&[0; 23]);
 
-    assert!(let Error::InvalidSegmentSize(23) = error);
+    assert!(let Error::TruncatedHeader { len: 23 } = error);
 }
 
 #[test]
@@ -61,7 +61,7 @@ fn missing_payload_is_reported_without_disrupting_delivery() {
 
     let error = reject_then_receive(&short);
 
-    assert!(let Error::InvalidSegmentDataSize(3, 2) = error);
+    assert!(let Error::TruncatedPayload { declared: 3, available: 2 } = error);
 }
 
 #[rstest]
@@ -90,7 +90,7 @@ fn a_truncated_second_payload_leaves_the_first_message_available() {
 
     let result = sut.input(&datagram);
 
-    assert!(let Err(Error::InvalidSegmentDataSize(1, 0)) = result);
+    assert!(let Err(Error::TruncatedPayload { declared: 1, available: 0 }) = result);
     expect_message(&mut sut, b"good");
     expect_empty(&mut sut);
 }
@@ -108,7 +108,7 @@ fn malformed_foreign_segment() -> Vec<u8> {
 fn a_foreign_conversation_takes_precedence_over_bad_length_and_command() {
     let error = reject_then_receive(&malformed_foreign_segment());
 
-    assert!(let Error::ConvInconsistent { expected, found } = error);
+    assert!(let Error::ConversationMismatch { expected, found } = error);
     check!(expected == ConversationId::new(7));
     check!(found == ConversationId::new(8));
 }
@@ -119,7 +119,7 @@ fn conversation_zero_rejects_a_foreign_first_segment() {
 
     let result = sut.input(&Segment::window(1024, 0).encode());
 
-    assert!(let Err(Error::ConvInconsistent { expected, found }) = result);
+    assert!(let Err(Error::ConversationMismatch { expected, found }) = result);
     check!(expected == ConversationId::new(0));
     check!(found == ConversationId::new(7));
     check!(sut.conversation_id() == ConversationId::new(0));
@@ -134,7 +134,7 @@ fn a_foreign_second_segment_preserves_the_conversation_and_first_message() {
 
     let result = sut.input(&datagram);
 
-    assert!(let Err(Error::ConvInconsistent { expected, found }) = result);
+    assert!(let Err(Error::ConversationMismatch { expected, found }) = result);
     check!(expected == ConversationId::new(7));
     check!(found == ConversationId::new(u32::MAX));
     check!(sut.conversation_id() == ConversationId::new(7));
@@ -175,7 +175,7 @@ proptest! {
                     prop_assert!(matches!(result, Ok(n) if n == packet.len()), "{result:?}");
                 }
                 other => {
-                    prop_assert!(matches!(result, Err(Error::UnsupportedCmd(cmd)) if cmd == other));
+                    prop_assert!(matches!(result, Err(Error::UnknownCommand(cmd)) if cmd == other));
                 }
             }
 
@@ -186,7 +186,7 @@ proptest! {
             let result = sut.recv(&mut [0; 128]);
             prop_assert!(matches!(
                 result,
-                Ok(_) | Err(Error::RecvQueueEmpty | Error::ExpectingFragment)
+                Ok(_) | Err(Error::NoMessage | Error::IncompleteMessage)
             ));
         }
     }

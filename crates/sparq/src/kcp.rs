@@ -89,7 +89,7 @@ impl<Output> Kcp<Output> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::UserBufTooBig`] if the write needs 128 or more new
+    /// Returns [`Error::MessageTooLarge`] if the write needs 128 or more new
     /// segments and no bytes were accepted.
     pub fn send(&mut self, buf: &[u8]) -> KcpResult<usize> {
         self.session.send(buf).map_err(Error::from)
@@ -122,9 +122,9 @@ impl<Output> Kcp<Output> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidMtu`] if the MTU is
-    /// below 50 bytes or the maximum payload length exceeds `u32::MAX`.
-    /// On 32-bit targets, sparq still rejects an MTU if
+    /// Returns [`Error::MtuTooSmall`] if the MTU is below 50 bytes and
+    /// [`Error::MtuTooLarge`] if the maximum payload length exceeds
+    /// `u32::MAX`. On 32-bit targets, sparq also rejects an MTU if
     /// `3 * (mtu + KCP_OVERHEAD)` exceeds `isize::MAX`. The buffer size
     /// formula came from kcp 0.6.0. sparq added the check.
     pub fn set_mtu(&mut self, mtu: usize) -> KcpResult<()> {

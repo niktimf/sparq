@@ -44,7 +44,7 @@ impl Link {
         for _ in self.received.len()..=COUNT {
             match receiver.recv(&mut buffer) {
                 Ok(n) => self.received.push(buffer[..n].to_vec()),
-                Err(Error::RecvQueueEmpty) => return,
+                Err(Error::NoMessage) => return,
                 Err(error) => panic!("{now} ms: {} expected message: {error}", self.direction),
             }
         }

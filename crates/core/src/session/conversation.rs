@@ -53,7 +53,7 @@ mod tests {
 
         assert!(let Err(error) = result);
         check!(sut.conversation_id() == expected);
-        check!(error == Error::ConvInconsistent { expected, found });
-        check!(error.to_string() == "conv inconsistent, expected 7, found 8");
+        check!(error == Error::ConversationMismatch { expected, found });
+        check!(error.to_string() == "conversation ID mismatch: expected 7, found 8");
     }
 }

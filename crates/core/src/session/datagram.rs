@@ -41,7 +41,10 @@ impl TryFrom<usize> for Mtu {
     fn try_from(bytes: usize) -> KcpResult<Self> {
         if bytes < Self::MIN || bytes < KCP_OVERHEAD {
             debug!("set_mtu mtu={} invalid", bytes);
-            return Err(Error::InvalidMtu(bytes));
+            return Err(Error::MtuTooSmall {
+                mtu: bytes,
+                min: Self::MIN,
+            });
         }
         let mtu = Self(bytes);
         let mss_fits = u32::try_from(mtu.mss()).is_ok();
@@ -49,7 +52,7 @@ impl TryFrom<usize> for Mtu {
         if mss_fits && buffer_fits {
             Ok(mtu)
         } else {
-            Err(Error::InvalidMtu(bytes))
+            Err(Error::MtuTooLarge { mtu: bytes })
         }
     }
 }

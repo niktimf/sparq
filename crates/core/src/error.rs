@@ -1,31 +1,37 @@
 use crate::ConversationId;
 
-/// KCP protocol errors
+/// Errors of a KCP session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Error {
-    #[error("conv inconsistent, expected {expected}, found {found}")]
-    ConvInconsistent {
+    #[error("conversation ID mismatch: expected {expected}, found {found}")]
+    ConversationMismatch {
         expected: ConversationId,
         found: ConversationId,
     },
-    #[error("invalid mtu {0}")]
-    InvalidMtu(usize),
-    #[error("invalid segment size {0}")]
-    InvalidSegmentSize(usize),
-    #[error("invalid segment data size, expected {0}, found {1}")]
-    InvalidSegmentDataSize(usize, usize),
+    #[error("MTU of {mtu} bytes is below the minimum of {min}")]
+    MtuTooSmall { mtu: usize, min: usize },
+    /// The payload length or the send buffer for this MTU does not fit.
+    #[error("MTU of {mtu} bytes is too large")]
+    MtuTooLarge { mtu: usize },
+    #[error("datagram of {len} bytes is shorter than a segment header")]
+    TruncatedHeader { len: usize },
+    #[error("segment declares {declared} payload bytes, {available} remain")]
+    TruncatedPayload { declared: usize, available: usize },
+    #[error("unknown command {0}")]
+    UnknownCommand(u8),
     #[error("need to call update() once")]
     NeedUpdate,
-    #[error("recv queue is empty")]
-    RecvQueueEmpty,
-    #[error("expecting fragment")]
-    ExpectingFragment,
-    #[error("command {0} is not supported")]
-    UnsupportedCmd(u8),
-    #[error("user's send buffer is too big")]
-    UserBufTooBig,
-    #[error("user's recv buffer is too small")]
-    UserBufTooSmall,
+    #[error("no message to receive")]
+    NoMessage,
+    #[error("the next message is missing fragments")]
+    IncompleteMessage,
+    /// A message must fit in 127 segments.
+    #[error("message of {len} bytes exceeds the limit of {limit}")]
+    MessageTooLarge { len: usize, limit: usize },
+    #[error("message of {needed} bytes does not fit a buffer of {available}")]
+    BufferTooSmall { needed: usize, available: usize },
+    #[error("payload of {len} bytes does not fit the length field")]
+    PayloadTooLarge { len: usize },
 }
 
 /// Result of a KCP session operation.
@@ -36,17 +42,21 @@ impl From<sparq_wire::DecodeError> for Error {
         use sparq_wire::DecodeError;
 
         match error {
-            DecodeError::InvalidSegmentSize(size) => Self::InvalidSegmentSize(size),
-            DecodeError::InvalidSegmentDataSize(expected, actual) => {
-                Self::InvalidSegmentDataSize(expected, actual)
-            }
-            DecodeError::UnsupportedCmd(cmd) => Self::UnsupportedCmd(cmd),
+            DecodeError::TruncatedHeader { len } => Self::TruncatedHeader { len },
+            DecodeError::TruncatedPayload {
+                declared,
+                available,
+            } => Self::TruncatedPayload {
+                declared,
+                available,
+            },
+            DecodeError::UnknownCommand(command) => Self::UnknownCommand(command),
         }
     }
 }
 
 impl From<sparq_wire::EncodeError> for Error {
-    fn from(_: sparq_wire::EncodeError) -> Self {
-        Self::UserBufTooBig
+    fn from(error: sparq_wire::EncodeError) -> Self {
+        Self::PayloadTooLarge { len: error.0 }
     }
 }

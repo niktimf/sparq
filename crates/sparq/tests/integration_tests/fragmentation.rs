@@ -16,7 +16,9 @@ fn read_after_short_buffer(receiver: &mut Kcp<Outbox>, expected: &[u8]) {
     let short = &mut buf[..expected.len() - 1];
 
     assert!(receiver.peeksize().unwrap() == expected.len());
-    assert!(let Err(Error::UserBufTooSmall) = receiver.recv(short));
+    assert!(let Err(Error::BufferTooSmall { needed, available }) = receiver.recv(short));
+    assert!(needed == expected.len());
+    assert!(available == expected.len() - 1);
     assert!(receiver.peeksize().unwrap() == expected.len());
 
     let received = receiver.recv(&mut buf).unwrap();
@@ -47,7 +49,7 @@ fn messages_keep_their_boundaries_across_fragments(#[case] len: usize, #[case] f
 
     read_after_short_buffer(&mut bob, &message);
     read_after_short_buffer(&mut bob, b"end");
-    assert!(let Err(Error::RecvQueueEmpty) = bob.recv(&mut [0; MTU]));
+    assert!(let Err(Error::NoMessage) = bob.recv(&mut [0; MTU]));
 }
 
 #[test]
@@ -65,12 +67,12 @@ fn an_incomplete_message_waits_for_its_last_fragment() {
     assert!(let [first, last] = packets.as_slice());
 
     bob.input(first).unwrap();
-    assert!(let Err(Error::ExpectingFragment) = bob.peeksize());
-    assert!(let Err(Error::ExpectingFragment) = bob.recv(&mut [0; MTU]));
+    assert!(let Err(Error::IncompleteMessage) = bob.peeksize());
+    assert!(let Err(Error::IncompleteMessage) = bob.recv(&mut [0; MTU]));
 
     bob.input(last).unwrap();
     read_after_short_buffer(&mut bob, &message);
-    assert!(let Err(Error::RecvQueueEmpty) = bob.recv(&mut [0; MTU]));
+    assert!(let Err(Error::NoMessage) = bob.recv(&mut [0; MTU]));
 }
 
 #[test]
@@ -87,14 +89,14 @@ fn owned_messages_wait_for_all_fragments_and_keep_their_boundaries() {
     assert!(let [first, last] = packets.as_slice());
 
     sut.input(first).unwrap();
-    assert!(let Err(Error::ExpectingFragment) = sut.recv_owned());
+    assert!(let Err(Error::IncompleteMessage) = sut.recv_owned());
     sut.input(last).unwrap();
     let assembled = sut.recv_owned().unwrap();
     let single = sut.recv_owned().unwrap();
 
     check!(*assembled == message[..]);
     check!(&*single == b"end");
-    check!(let Err(Error::RecvQueueEmpty) = sut.recv_owned());
+    check!(let Err(Error::NoMessage) = sut.recv_owned());
 }
 
 #[rstest]
@@ -123,9 +125,9 @@ fn stream_bytes_can_be_read_before_the_next_segment_arrives(
 
     bob.input(first).unwrap();
     read_after_short_buffer(&mut bob, &stream[..MSS]);
-    assert!(let Err(Error::RecvQueueEmpty) = bob.recv(&mut [0; MTU]));
+    assert!(let Err(Error::NoMessage) = bob.recv(&mut [0; MTU]));
 
     bob.input(last).unwrap();
     read_after_short_buffer(&mut bob, &stream[MSS..]);
-    assert!(let Err(Error::RecvQueueEmpty) = bob.recv(&mut [0; MTU]));
+    assert!(let Err(Error::NoMessage) = bob.recv(&mut [0; MTU]));
 }

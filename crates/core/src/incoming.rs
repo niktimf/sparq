@@ -151,9 +151,9 @@ impl Receiver {
     }
 
     pub(crate) fn peek_size(&self) -> KcpResult<usize> {
-        let first = self.ready.front().ok_or(Error::RecvQueueEmpty)?;
+        let first = self.ready.front().ok_or(Error::NoMessage)?;
         if self.ready.len() <= usize::from(first.remaining) {
-            return Err(Error::ExpectingFragment);
+            return Err(Error::IncompleteMessage);
         }
 
         let size = self
@@ -170,7 +170,10 @@ impl Receiver {
         let size = self.peek_size()?;
         let Some(message) = buf.get_mut(..size) else {
             debug!("recv peeksize={} bufsize={} too small", size, buf.len());
-            return Err(Error::UserBufTooSmall);
+            return Err(Error::BufferTooSmall {
+                needed: size,
+                available: buf.len(),
+            });
         };
 
         self.copy_message(message);

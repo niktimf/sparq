@@ -53,7 +53,9 @@ fn a_write_requiring_128_segments_leaves_an_empty_queue_untouched(
 
     let result = sut.send(&payload(len));
 
-    assert!(let Err(Error::UserBufTooBig) = result);
+    assert!(let Err(Error::MessageTooLarge { len: rejected, limit }) = result);
+    check!(rejected == len);
+    check!(limit == 127 * MSS);
     check!(sut.wait_snd() == 0);
     sut.update(0).unwrap();
     check!(out.is_empty());

@@ -40,8 +40,8 @@ pub(super) struct Segments<'d> {
 
 impl<'d> Segments<'d> {
     /// # Errors
-    /// Returns [`Error::InvalidSegmentSize`] for a datagram shorter than
-    /// one header.
+    /// Returns [`Error::TruncatedHeader`] for a datagram shorter than one
+    /// header.
     pub(super) fn new(data: &'d [u8]) -> KcpResult<Self> {
         trace!("[RI] {} bytes", data.len());
         if data.len() < KCP_OVERHEAD {
@@ -50,7 +50,7 @@ impl<'d> Segments<'d> {
                 data.len(),
                 KCP_OVERHEAD
             );
-            return Err(Error::InvalidSegmentSize(data.len()));
+            return Err(Error::TruncatedHeader { len: data.len() });
         }
         Ok(Self { data, rest: data })
     }
@@ -71,7 +71,7 @@ impl<'d> Segments<'d> {
         let found = ConversationId::from(get_conv(self.rest));
         if found != expected {
             debug!("input conv={found} expected conv={expected} not match");
-            return Err(Error::ConvInconsistent { expected, found });
+            return Err(Error::ConversationMismatch { expected, found });
         }
         let (segment, rest) = decode(self.rest)
             .inspect_err(|err| debug!("input bufsize={} {err}", self.data.len()))?;

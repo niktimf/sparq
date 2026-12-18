@@ -185,7 +185,8 @@ impl Sender {
 
     fn too_large(len: usize, mss: usize) -> Error {
         debug!("send bufsize={} mss={} too large", len, mss);
-        Error::UserBufTooBig
+        let limit = usize::from(Self::MAX_SEGMENTS).saturating_mul(mss);
+        Error::MessageTooLarge { len, limit }
     }
 
     // In stream mode the last queued segment grows up to the MSS first.
