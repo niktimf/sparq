@@ -1,9 +1,12 @@
 use assert2::{assert, check};
 use rstest::rstest;
-use sparq::{ConversationId, Kcp};
+use std::num::{NonZeroU16, NonZeroU32};
+
+use sparq::{CongestionControl, ConversationId, FastResend, Kcp, Settings};
 
 use crate::support::outbox::Outbox;
 use crate::support::segment::{numbers, Segment, PUSH};
+use crate::support::sessions::{low_latency, widen_windows};
 
 #[rstest]
 #[case::older(vec![Segment::ack(1, 999)], &[0], &[])]
@@ -30,7 +33,7 @@ fn acks_in_one_datagram_trigger_fast_resends_up_to_the_highest_eligible_number(
         normal
     };
     check!(numbers(&out, PUSH) == expected);
-    check!(sut.wait_snd() == 4 - acks.len());
+    check!(sut.pending_segments() == 4 - acks.len());
 }
 
 #[test]
@@ -41,7 +44,7 @@ fn an_ack_for_a_number_not_yet_sent_triggers_no_fast_resend() {
     sut.update(1020).unwrap();
 
     check!(numbers(&out, PUSH).is_empty());
-    check!(sut.wait_snd() == 4);
+    check!(sut.pending_segments() == 4);
 }
 
 #[rstest]
@@ -49,12 +52,17 @@ fn an_ack_for_a_number_not_yet_sent_triggers_no_fast_resend() {
 #[case::one_past_u16_max(65536)]
 #[case::two_past_u16_max(65537)]
 fn a_large_fast_resend_threshold_keeps_the_send_window_full_without_exceeding_it(
-    #[case] threshold: i32,
+    #[case] threshold: u32,
 ) {
     let out = Outbox::default();
     let mut sut = Kcp::new(ConversationId::new(7), out.clone());
-    sut.set_nodelay(true, 20, threshold, false);
-    sut.set_wndsize(6, 1024);
+    sut.set_settings(Settings {
+        fast_resend: FastResend::After(NonZeroU32::new(threshold).unwrap()),
+        congestion_control: CongestionControl::Enabled,
+        ..low_latency()
+    });
+    sut.set_send_window(NonZeroU16::new(6).unwrap());
+    sut.set_receive_window(1024);
     for msg in [b"A", b"B", b"C"] {
         sut.send(msg).unwrap();
     }
@@ -81,7 +89,7 @@ fn a_large_fast_resend_threshold_keeps_the_send_window_full_without_exceeding_it
     sut.update(80).unwrap();
 
     check!(numbers(&out, PUSH) == [3, 4, 5, 6]);
-    check!(sut.wait_snd() == 6);
+    check!(sut.pending_segments() == 6);
     sut.input(&Segment::window(1024, 3).encode()).unwrap();
     sut.update(100).unwrap();
     check!(numbers(&out, PUSH) == [7]);
@@ -91,8 +99,11 @@ fn a_large_fast_resend_threshold_keeps_the_send_window_full_without_exceeding_it
 fn four_segments_sent_at_1000() -> (Kcp<Outbox>, Outbox) {
     let out = Outbox::default();
     let mut sut = Kcp::new_stream(ConversationId::new(7), out.clone());
-    sut.set_wndsize(1024, 1024);
-    sut.set_nodelay(true, 20, 1, true);
+    widen_windows(&mut sut);
+    sut.set_settings(Settings {
+        fast_resend: FastResend::After(NonZeroU32::MIN),
+        ..low_latency()
+    });
     sut.set_mtu(256).unwrap();
     // По 232 байта в каждом из четырёх сегментов.
     sut.send(&[0x33; 4 * 232]).unwrap();

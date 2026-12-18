@@ -1,16 +1,21 @@
+use std::num::NonZeroU16;
+
 use assert2::{assert, check};
 use sparq_core::{ConversationId, Session};
 
-use crate::support::{read_all, transfer};
+use crate::support::{low_latency, read_all, transfer};
 
 #[test]
 fn a_partial_stream_write_reports_the_prefix_so_only_the_rest_is_retried() {
     let mut sut = Session::new_stream(ConversationId::new(7));
     let mut peer = Session::new_stream(ConversationId::new(7));
     sut.set_mtu(256).unwrap();
-    sut.set_wndsize(1024, 1024);
-    peer.set_wndsize(1024, 1024);
-    sut.set_nodelay(true, 20, 0, true);
+    let window = NonZeroU16::new(1024).unwrap();
+    sut.set_send_window(window);
+    sut.set_receive_window(window.get());
+    peer.set_send_window(window);
+    peer.set_receive_window(window.get());
+    sut.set_settings(low_latency());
     sut.send(b"A").unwrap();
     let data: Vec<_> = (0..=u8::MAX).cycle().take(231 + 129 * 232).collect();
 

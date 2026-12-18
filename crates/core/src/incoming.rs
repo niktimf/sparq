@@ -80,8 +80,10 @@ impl Receiver {
         self.window
     }
 
+    /// Change the window and move segments that now fit into `ready`.
     pub(crate) fn set_window(&mut self, window: u16) {
         self.window = window;
+        self.move_ready();
     }
 
     /// Free space in `ready`, advertised to the peer.

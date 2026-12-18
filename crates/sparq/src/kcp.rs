@@ -1,8 +1,9 @@
 use std::fmt::{self, Debug};
 use std::io::{self, Write};
-use std::time::Instant;
+use std::num::{NonZeroU16, NonZeroU32};
+use std::time::{Duration, Instant};
 
-use sparq_core::{ConversationId, Flush, Session, Settings};
+use sparq_core::{ConversationId, FastResend, Flush, Session, Settings};
 #[cfg(feature = "tokio")]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -56,11 +57,6 @@ impl<Output> Kcp<Output> {
         Self { session, output }
     }
 
-    /// Moves consecutive segments into the receive queue as space permits.
-    pub fn move_buf(&mut self) {
-        self.session.move_buf();
-    }
-
     /// Receives the next message and returns the number of bytes copied.
     pub fn recv(&mut self, buf: &mut [u8]) -> KcpResult<usize> {
         self.session.recv(buf).map_err(Error::from)
@@ -78,8 +74,8 @@ impl<Output> Kcp<Output> {
     }
 
     /// Returns the next message size in bytes without consuming it.
-    pub fn peeksize(&self) -> KcpResult<usize> {
-        self.session.peeksize().map_err(Error::from)
+    pub fn next_message_len(&self) -> KcpResult<usize> {
+        self.session.next_message_len().map_err(Error::from)
     }
 
     /// Queues data for transmission and returns the number of bytes accepted.
@@ -108,14 +104,14 @@ impl<Output> Kcp<Output> {
 
     /// Returns the delay in milliseconds until the next update, assuming
     /// no intervening calls to [`Self::input`] or [`Self::send`].
-    pub fn check(&self, current: u32) -> u32 {
-        self.session.check(current)
+    pub fn update_delay(&self, current: u32) -> u32 {
+        self.session.update_delay(current)
     }
 
     /// Returns when [`Self::update_at`] is next due, not earlier than `now`,
     /// assuming no intervening calls to [`Self::input`] or [`Self::send`].
-    pub fn check_at(&self, now: Instant) -> Instant {
-        self.session.check_at(now)
+    pub fn next_update_at(&self, now: Instant) -> Instant {
+        self.session.next_update_at(now)
     }
 
     /// Changes the maximum transmission unit in bytes (default 1400).
@@ -137,19 +133,10 @@ impl<Output> Kcp<Output> {
         self.session.mtu()
     }
 
-    /// Sets the update interval in milliseconds.
-    pub fn set_interval(&mut self, interval: u32) {
+    /// Sets the time between flushes, clamped to 10 ms..=5 s with
+    /// millisecond precision (default 100 ms).
+    pub fn set_interval(&mut self, interval: Duration) {
         self.session.set_interval(interval);
-    }
-
-    /// Configures low-latency operation, e.g. `set_nodelay(true, 20, 2, true)`.
-    ///
-    /// - `nodelay` enables no-delay mode (off by default).
-    /// - `interval` sets the update interval in milliseconds (default 100).
-    /// - `resend` sets the fast resend threshold (zero disables it by default).
-    /// - `nc` disables congestion control when true (default false).
-    pub fn set_nodelay(&mut self, nodelay: bool, interval: i32, resend: i32, nc: bool) {
-        self.session.set_nodelay(nodelay, interval, resend, nc);
     }
 
     /// Returns the retransmission and flush settings.
@@ -158,50 +145,58 @@ impl<Output> Kcp<Output> {
     }
 
     /// Applies retransmission and flush settings. The latency resets the
-    /// minimum timeout set by [`Self::set_rx_minrto`].
+    /// minimum timeout set by [`Self::set_minimum_timeout`].
     pub fn set_settings(&mut self, settings: Settings) {
         self.session.set_settings(settings);
     }
 
-    /// Sets the send and receive windows in segments (defaults 32 and 128).
-    pub fn set_wndsize(&mut self, sndwnd: u16, rcvwnd: u16) {
-        self.session.set_wndsize(sndwnd, rcvwnd);
+    /// Sets the most segments in flight (default 32).
+    pub fn set_send_window(&mut self, window: NonZeroU16) {
+        self.session.set_send_window(window);
     }
 
-    /// Returns the send window in segments.
-    #[inline]
-    pub fn snd_wnd(&self) -> u16 {
-        self.session.snd_wnd()
+    /// Sets the most segments waiting for the application, at least 128
+    /// (default 128). Segments that already arrived and fit the larger
+    /// window join the receive queue at once.
+    pub fn set_receive_window(&mut self, window: u16) {
+        self.session.set_receive_window(window);
     }
 
-    /// Returns the receive window in segments.
+    /// Returns the most segments in flight.
     #[inline]
-    pub fn rcv_wnd(&self) -> u16 {
-        self.session.rcv_wnd()
+    pub fn send_window(&self) -> u16 {
+        self.session.send_window()
+    }
+
+    /// Returns the most segments waiting for the application.
+    #[inline]
+    pub fn receive_window(&self) -> u16 {
+        self.session.receive_window()
     }
 
     /// Counts queued and unacknowledged segments.
     #[inline]
-    pub fn wait_snd(&self) -> usize {
-        self.session.wait_snd()
+    pub fn pending_segments(&self) -> usize {
+        self.session.pending_segments()
     }
 
-    /// Returns the remote receive window in segments.
+    /// Returns the free receive window last advertised by the peer.
     #[inline]
-    pub fn rmt_wnd(&self) -> u16 {
-        self.session.rmt_wnd()
+    pub fn remote_window(&self) -> u16 {
+        self.session.remote_window()
     }
 
-    /// Sets the minimum retransmission timeout in milliseconds.
+    /// Sets the lower bound of the retransmission timeout until the next
+    /// [`Self::set_settings`].
     #[inline]
-    pub fn set_rx_minrto(&mut self, rto: u32) {
-        self.session.set_rx_minrto(rto);
+    pub fn set_minimum_timeout(&mut self, minimum: Duration) {
+        self.session.set_minimum_timeout(minimum);
     }
 
-    /// Sets the fast resend threshold.
+    /// Sets when a segment is resent after ACKs for later segments.
     #[inline]
-    pub fn set_fast_resend(&mut self, fr: u32) {
-        self.session.set_fast_resend(fr);
+    pub fn set_fast_resend(&mut self, fast_resend: FastResend) {
+        self.session.set_fast_resend(fast_resend);
     }
 
     /// Returns the KCP header size in bytes.
@@ -222,10 +217,11 @@ impl<Output> Kcp<Output> {
         self.session.mss()
     }
 
-    /// Sets the transmission count at which a link is considered dead.
+    /// Sets how many times one segment may be sent before the link counts
+    /// as dead (default 20).
     #[inline]
-    pub fn set_maximum_resend_times(&mut self, dead_link: u32) {
-        self.session.set_maximum_resend_times(dead_link);
+    pub fn set_max_transmissions(&mut self, transmissions: NonZeroU32) {
+        self.session.set_max_transmissions(transmissions);
     }
 
     /// Returns whether a segment has reached the transmission limit.
@@ -248,14 +244,14 @@ impl<Output: Write> Kcp<Output> {
     }
 
     /// Updates the clock in milliseconds and flushes if due.
-    /// Call every 10 to 100 ms or use [`Self::check`] to schedule updates.
-    /// See [`Session::update`] for a clock that goes back.
+    /// Call every 10 to 100 ms or use [`Self::update_delay`] to schedule
+    /// updates. See [`Session::update`] for a clock that goes back.
     pub fn update(&mut self, current: u32) -> KcpResult<()> {
         Self::write_datagrams(&mut self.output, self.session.update(current)?)
     }
 
     /// Updates the clock from a monotonic `now` and flushes if due.
-    /// Use [`Self::check_at`] to schedule updates. See
+    /// Use [`Self::next_update_at`] to schedule updates. See
     /// [`Session::update_at`] for how the session counts time.
     pub fn update_at(&mut self, now: Instant) -> KcpResult<()> {
         Self::write_datagrams(&mut self.output, self.session.update_at(now)?)
@@ -285,13 +281,14 @@ impl<Output: AsyncWrite + Unpin> Kcp<Output> {
     }
 
     /// Updates the clock in milliseconds and flushes if due.
-    /// Call every 10 to 100 ms or use [`Self::check`] to schedule updates.
+    /// Call every 10 to 100 ms or use [`Self::update_delay`] to schedule
+    /// updates.
     pub async fn async_update(&mut self, current: u32) -> KcpResult<()> {
         Self::async_write_datagrams(&mut self.output, self.session.update(current)?).await
     }
 
     /// Updates the clock from a monotonic `now` and flushes if due.
-    /// Use [`Self::check_at`] to schedule updates.
+    /// Use [`Self::next_update_at`] to schedule updates.
     pub async fn async_update_at(&mut self, now: Instant) -> KcpResult<()> {
         Self::async_write_datagrams(&mut self.output, self.session.update_at(now)?).await
     }

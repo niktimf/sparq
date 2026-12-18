@@ -2,9 +2,12 @@ use assert2::{assert, check};
 use rstest::rstest;
 use sparq_core::wire::decode;
 use sparq_core::wire::Command::{self, Ack, Push, Wask, Wins};
+use std::num::NonZeroU32;
+use std::time::Duration;
+
 use sparq_core::{ConversationId, Error, Session};
 
-use crate::support::{drain, packet};
+use crate::support::{drain, low_latency, packet};
 
 #[test]
 fn an_ack_requested_before_the_clock_starts_remains_pending() {
@@ -28,7 +31,7 @@ fn only_overflowing_acks_trigger_a_write_before_the_deadline(
 ) {
     let mut sut = Session::new(ConversationId::new(7));
     sut.set_mtu(mtu).unwrap();
-    sut.set_interval(20);
+    sut.set_interval(Duration::from_millis(20));
     assert!(drain(sut.update(0).unwrap()).is_empty());
     sut.input(&packet(128, &[(Push, 1, 11), (Push, 2, 12), (Push, 3, 13)]))
         .unwrap();
@@ -48,7 +51,7 @@ fn only_overflowing_acks_trigger_a_write_before_the_deadline(
 #[test]
 fn increasing_the_mtu_keeps_a_buffered_ack_and_fits_the_next_message() {
     let mut sut = Session::new(ConversationId::new(7));
-    sut.set_nodelay(true, 20, 0, true);
+    sut.set_settings(low_latency());
     sut.set_mtu(50).unwrap();
     assert!(drain(sut.update(0).unwrap()).is_empty());
     sut.input(&packet(128, &[(Push, 1, 11)])).unwrap();
@@ -93,6 +96,26 @@ fn a_full_receive_queue_acks_the_next_segment_but_una_waits_for_a_read() {
     let (report, tail) = decode(reply).unwrap();
     check!(report.header.cmd == Wins);
     check!((report.header.wnd, report.header.una) == (0, 129));
+    check!(tail.is_empty());
+}
+
+#[test]
+fn a_larger_receive_window_takes_the_waiting_segment_at_once() {
+    let mut sut = Session::new(ConversationId::new(7));
+    for sn in 0..=128 {
+        sut.input(&packet(128, &[(Push, sn, 0)])).unwrap();
+    }
+    drop(drain(sut.update(0).unwrap()));
+
+    sut.set_receive_window(256);
+
+    sut.input(&packet(128, &[(Wask, 0, 0)])).unwrap();
+    let replies = drain(sut.flush().unwrap());
+    assert!(let [reply] = replies.as_slice());
+    let (report, tail) = decode(reply).unwrap();
+    check!(report.header.cmd == Wins);
+    // 129 segments wait in a window of 256, and 129 is the next number.
+    check!((report.header.wnd, report.header.una) == (127, 129));
     check!(tail.is_empty());
 }
 
@@ -146,7 +169,7 @@ fn both_window_probes_echo_the_last_ack_across_a_datagram_boundary() {
 fn a_datagram_stays_available_until_the_writer_confirms_it() {
     let mut sut = Session::new(ConversationId::new(7));
     sut.set_mtu(50).unwrap();
-    sut.set_nodelay(true, 20, 0, true);
+    sut.set_settings(low_latency());
     sut.send(b"abcdefghijklmnopqrstuvwxyz!").unwrap();
 
     let mut flush = sut.update(0).unwrap();
@@ -166,8 +189,8 @@ fn a_datagram_stays_available_until_the_writer_confirms_it() {
 fn a_push_waiting_behind_unsent_acks_starts_its_timer_without_killing_the_link() {
     let mut sut = Session::new(ConversationId::new(7));
     sut.set_mtu(50).unwrap();
-    sut.set_nodelay(true, 20, 0, true);
-    sut.set_maximum_resend_times(1);
+    sut.set_settings(low_latency());
+    sut.set_max_transmissions(NonZeroU32::MIN);
     sut.input(&packet(128, &[(Push, 1, 11), (Push, 2, 12)]))
         .unwrap();
     sut.send(b"A").unwrap();

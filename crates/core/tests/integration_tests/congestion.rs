@@ -34,5 +34,5 @@ fn combined_acks_grow_the_window_beyond_two_segments_at_large_mss(#[case] mss: u
 
     send_and_ack(&mut sut, &mut peer, b"FGH");
 
-    assert!(sut.wait_snd() == 0);
+    assert!(sut.pending_segments() == 0);
 }

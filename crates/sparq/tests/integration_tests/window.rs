@@ -5,6 +5,7 @@ use sparq::{ConversationId, Kcp};
 use crate::support::expect::{expect_empty, expect_message};
 use crate::support::outbox::Outbox;
 use crate::support::segment::{numbers, Segment, ACK, PUSH, WINDOW_ASK};
+use crate::support::sessions::{low_latency, widen_windows};
 
 // Окно из профиля потребителя в docs/test-plan.md.
 const WINDOW: u32 = 1024;
@@ -24,8 +25,8 @@ fn only_segments_in_or_behind_the_receive_window_get_an_ack(
 ) {
     let out = Outbox::default();
     let mut sut = Kcp::new_stream(ConversationId::new(7), out.clone());
-    sut.set_wndsize(1024, 1024);
-    sut.set_nodelay(true, 20, 0, true);
+    widen_windows(&mut sut);
+    sut.set_settings(low_latency());
 
     sut.input(&Segment::push(sn, b"A").encode()).unwrap();
     sut.update(0).unwrap();
@@ -36,8 +37,8 @@ fn only_segments_in_or_behind_the_receive_window_get_an_ack(
 #[test]
 fn closing_the_gap_releases_each_pending_byte_once_and_skips_old_data() {
     let mut sut = Kcp::new_stream(ConversationId::new(7), Outbox::default());
-    sut.set_wndsize(1024, 1024);
-    sut.set_nodelay(true, 20, 0, true);
+    widen_windows(&mut sut);
+    sut.set_settings(low_latency());
     sut.input(&Segment::push(u32::MAX, b"old").encode())
         .unwrap();
     sut.input(&Segment::push(1, b"B").encode()).unwrap();
@@ -64,7 +65,7 @@ fn a_cumulative_ack_leaves_only_the_unconfirmed_suffix_for_retransmission(
 ) {
     let out = Outbox::default();
     let mut sut = Kcp::new(ConversationId::new(7), out.clone());
-    sut.set_nodelay(true, 20, 0, true);
+    sut.set_settings(low_latency());
     for msg in [b"A", b"B", b"C"] {
         sut.send(msg).unwrap();
     }
@@ -73,7 +74,7 @@ fn a_cumulative_ack_leaves_only_the_unconfirmed_suffix_for_retransmission(
 
     sut.input(&Segment::window(1024, una).encode()).unwrap();
 
-    check!(sut.wait_snd() == expected.len());
+    check!(sut.pending_segments() == expected.len());
     sut.update(200).unwrap();
     check!(numbers(&out, PUSH) == expected);
 }
@@ -90,8 +91,8 @@ fn a_closed_window_is_probed_after_seven_seconds_across_clock_boundaries(
 ) {
     let out = Outbox::default();
     let mut sut = Kcp::new_stream(ConversationId::new(7), out.clone());
-    sut.set_wndsize(1024, 1024);
-    sut.set_nodelay(true, 20, 0, true);
+    widen_windows(&mut sut);
+    sut.set_settings(low_latency());
     sut.input(&Segment::window(0, 0).encode()).unwrap();
     sut.send(b"pending").unwrap();
     sut.update(start).unwrap();
@@ -100,7 +101,7 @@ fn a_closed_window_is_probed_after_seven_seconds_across_clock_boundaries(
     sut.update(start.wrapping_add(elapsed)).unwrap();
 
     check!(numbers(&out, WINDOW_ASK) == expected);
-    check!(sut.wait_snd() == 1);
+    check!(sut.pending_segments() == 1);
     sut.input(&Segment::window(1, 0).encode()).unwrap();
     sut.update(start.wrapping_add(elapsed + 20)).unwrap();
     check!(numbers(&out, PUSH) == [0]);

@@ -4,7 +4,7 @@ use sparq::{ConversationId, Error, Kcp};
 
 use crate::support::outbox::Outbox;
 use crate::support::payload::payload;
-use crate::support::sessions::session;
+use crate::support::sessions::{low_latency, session};
 
 // Размеры из сравнения реализаций KCP в docs/kcp-comparison.md.
 const MTU: usize = 256;
@@ -15,11 +15,11 @@ fn read_after_short_buffer(receiver: &mut Kcp<Outbox>, expected: &[u8]) {
     let mut buf = vec![0; expected.len()];
     let short = &mut buf[..expected.len() - 1];
 
-    assert!(receiver.peeksize().unwrap() == expected.len());
+    assert!(receiver.next_message_len().unwrap() == expected.len());
     assert!(let Err(Error::BufferTooSmall { needed, available }) = receiver.recv(short));
     assert!(needed == expected.len());
     assert!(available == expected.len() - 1);
-    assert!(receiver.peeksize().unwrap() == expected.len());
+    assert!(receiver.next_message_len().unwrap() == expected.len());
 
     let received = receiver.recv(&mut buf).unwrap();
     check!(received == expected.len());
@@ -36,11 +36,11 @@ fn messages_keep_their_boundaries_across_fragments(#[case] len: usize, #[case] f
     let mut bob = Kcp::new(ConversationId::new(7), Outbox::default());
     alice.set_mtu(MTU).unwrap();
     bob.set_mtu(MTU).unwrap();
-    alice.set_nodelay(true, 20, 0, true);
+    alice.set_settings(low_latency());
     let message = payload(len);
 
     assert!(alice.send(&message).unwrap() == len);
-    assert!(alice.wait_snd() == fragments);
+    assert!(alice.pending_segments() == fragments);
     assert!(alice.send(b"end").unwrap() == 3);
     alice.update(0).unwrap();
     for datagram in out.take() {
@@ -59,7 +59,7 @@ fn an_incomplete_message_waits_for_its_last_fragment() {
     let mut bob = Kcp::new(ConversationId::new(7), Outbox::default());
     alice.set_mtu(MTU).unwrap();
     bob.set_mtu(MTU).unwrap();
-    alice.set_nodelay(true, 20, 0, true);
+    alice.set_settings(low_latency());
     let message = payload(MSS + 1);
     alice.send(&message).unwrap();
     alice.update(0).unwrap();
@@ -67,7 +67,7 @@ fn an_incomplete_message_waits_for_its_last_fragment() {
     assert!(let [first, last] = packets.as_slice());
 
     bob.input(first).unwrap();
-    assert!(let Err(Error::IncompleteMessage) = bob.peeksize());
+    assert!(let Err(Error::IncompleteMessage) = bob.next_message_len());
     assert!(let Err(Error::IncompleteMessage) = bob.recv(&mut [0; MTU]));
 
     bob.input(last).unwrap();
@@ -80,7 +80,7 @@ fn owned_messages_wait_for_all_fragments_and_keep_their_boundaries() {
     let (mut sender, out) = session();
     let (mut sut, _) = session();
     sender.set_mtu(MTU).unwrap();
-    sender.set_nodelay(true, 20, 0, true);
+    sender.set_settings(low_latency());
     let message = payload(MSS + 1);
     sender.send(&message).unwrap();
     sender.send(b"end").unwrap();
@@ -113,7 +113,7 @@ fn stream_bytes_can_be_read_before_the_next_segment_arrives(
     let mut bob = Kcp::new_stream(ConversationId::new(7), Outbox::default());
     alice.set_mtu(MTU).unwrap();
     bob.set_mtu(receiver_mtu).unwrap();
-    alice.set_nodelay(true, 20, 0, true);
+    alice.set_settings(low_latency());
     let data = payload(len);
     let stream = [data.as_slice(), b"end"].concat();
 

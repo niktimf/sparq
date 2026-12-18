@@ -7,12 +7,12 @@ use sparq::{get_conv, get_sn, set_conv, ConversationId, Error, Kcp};
 use crate::support::expect::{expect_empty, expect_message};
 use crate::support::outbox::Outbox;
 use crate::support::segment::{number, Segment, ACK, PUSH, WINDOW_ASK, WINDOW_TELL};
-use crate::support::sessions::session;
+use crate::support::sessions::{low_latency, session, widen_windows};
 
 #[track_caller]
 fn reject_then_receive(datagram: &[u8]) -> sparq::Error {
     let (mut sut, out) = session();
-    sut.set_nodelay(true, 20, 0, true);
+    sut.set_settings(low_latency());
     sut.update(0).unwrap();
     let error = sut.input(datagram).unwrap_err();
     sut.update(20).unwrap();
@@ -162,8 +162,8 @@ proptest! {
         segments in vec(Segment::any_from_peer(), 1..=8),
     ) {
         let mut sut = Kcp::new_stream(ConversationId::new(7), Outbox::default());
-        sut.set_wndsize(1024, 1024);
-        sut.set_nodelay(true, 20, 0, true);
+        widen_windows(&mut sut);
+        sut.set_settings(low_latency());
         sut.send(&[0x33; 4000]).unwrap();
         sut.update(start).unwrap();
         let mut now = start;
@@ -181,7 +181,7 @@ proptest! {
 
             now = now.wrapping_add(20);
             prop_assert!(sut.update(now).is_ok());
-            let delay = sut.check(now);
+            let delay = sut.update_delay(now);
             prop_assert!((1..=20).contains(&delay), "{now} ms: delay {delay}");
             let result = sut.recv(&mut [0; 128]);
             prop_assert!(matches!(
@@ -199,7 +199,7 @@ proptest! {
     ) {
         let id = ConversationId::new(id);
         let mut sut = Kcp::new(id, Outbox::default());
-        sut.set_nodelay(true, 20, 0, true);
+        sut.set_settings(low_latency());
         sut.update(start).unwrap();
 
         let _ = sut.input(&datagram);
@@ -207,7 +207,7 @@ proptest! {
         prop_assert!(sut.conversation_id() == id);
         let now = start.wrapping_add(20);
         prop_assert!(sut.update(now).is_ok());
-        let delay = sut.check(now);
+        let delay = sut.update_delay(now);
         prop_assert!((1..=20).contains(&delay), "{now} ms: delay {delay}");
     }
 }

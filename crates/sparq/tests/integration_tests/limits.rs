@@ -1,11 +1,11 @@
 use assert2::{assert, check};
 use rstest::rstest;
-use sparq::{ConversationId, Error, Kcp, KCP_OVERHEAD};
+use sparq::{ConversationId, Error, Kcp, Latency, KCP_OVERHEAD};
 
 use crate::support::expect::one_packet;
 use crate::support::outbox::Outbox;
 use crate::support::payload::payload;
-use crate::support::sessions::stream;
+use crate::support::sessions::{low_latency, stream, widen_windows};
 
 // При MTU 256 в сегмент входит 232 байта данных (docs/kcp-comparison.md).
 const MSS: usize = 232;
@@ -16,8 +16,8 @@ fn sender(new: Constructor) -> (Kcp<Outbox>, Outbox) {
     let output = Outbox::default();
     let mut sender = new(ConversationId::new(7), output.clone());
     sender.set_mtu(256).unwrap();
-    sender.set_wndsize(1024, 1024);
-    sender.set_nodelay(true, 20, 0, true);
+    widen_windows(&mut sender);
+    sender.set_settings(low_latency());
     (sender, output)
 }
 
@@ -56,14 +56,14 @@ fn a_write_requiring_128_segments_leaves_an_empty_queue_untouched(
     assert!(let Err(Error::MessageTooLarge { len: rejected, limit }) = result);
     check!(rejected == len);
     check!(limit == 127 * MSS);
-    check!(sut.wait_snd() == 0);
+    check!(sut.pending_segments() == 0);
     sut.update(0).unwrap();
     check!(out.is_empty());
 }
 
 #[test]
 fn a_stream_accepts_only_the_prefix_when_the_rest_needs_128_segments() {
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.send(b"A").unwrap();
     let data = payload(231 + 128 * MSS);
 
@@ -71,7 +71,7 @@ fn a_stream_accepts_only_the_prefix_when_the_rest_needs_128_segments() {
     sut.update(0).unwrap();
 
     check!(accepted == 231);
-    check!(sut.wait_snd() == 1);
+    check!(sut.pending_segments() == 1);
     let packet = one_packet(&out);
     check!(&packet[KCP_OVERHEAD..] == [b"A".as_slice(), &data[..231]].concat());
 }

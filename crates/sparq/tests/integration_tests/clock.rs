@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use assert2::{assert, check};
 use bytes::Buf;
 use rstest::rstest;
+use sparq::Latency;
 
 use crate::support::expect::one_packet;
 use crate::support::segment::Segment;
@@ -20,7 +21,7 @@ const fn ms(millis: u64) -> Duration {
 fn after_the_clock_goes_back_an_hour_the_retry_waits_the_rest_of_its_timeout() {
     const START: u32 = 5_000_000;
     const HOUR_MS: u32 = 3_600_000;
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.send(b"A").unwrap();
     let jumped = START + 100 - HOUR_MS;
     let moments = [START, START + 100]
@@ -36,7 +37,7 @@ fn after_the_clock_goes_back_an_hour_the_retry_waits_the_rest_of_its_timeout() {
 fn after_thirty_days_without_updates_the_next_update_resends() {
     const MONTH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
     let start = Instant::now();
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.send(b"A").unwrap();
 
     let sent = push_offsets(&mut sut, &out, start, [Duration::ZERO, MONTH], 0, b"A");
@@ -56,7 +57,7 @@ fn a_round_trip_across_the_timestamp_wrap_sets_the_next_timeout(
 ) {
     const TURN: Duration = Duration::from_millis(1 << 32);
     let start = Instant::now();
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.update_at(start).unwrap();
     let acked = start + TURN + ms(50);
     sut.update_at(acked).unwrap();
@@ -75,7 +76,7 @@ fn a_round_trip_across_the_timestamp_wrap_sets_the_next_timeout(
 fn a_thousand_updates_half_a_millisecond_apart_resend_after_two_hundred_milliseconds() {
     const HALF_MS: Duration = Duration::from_micros(500);
     let start = Instant::now();
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.send(b"A").unwrap();
     let offsets = (0..1000).map(|step| HALF_MS * step);
 
@@ -87,7 +88,7 @@ fn a_thousand_updates_half_a_millisecond_apart_resend_after_two_hundred_millisec
 #[test]
 fn header_timestamps_count_whole_milliseconds_from_the_first_update() {
     let start = Instant::now();
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.update_at(start).unwrap();
     sut.send(b"A").unwrap();
 
@@ -103,9 +104,9 @@ fn header_timestamps_count_whole_milliseconds_from_the_first_update() {
 #[test]
 fn before_the_first_update_the_next_update_is_due_now() {
     let now = Instant::now();
-    let (sut, _) = stream(true);
+    let (sut, _) = stream(Latency::Low);
 
-    let due = sut.check_at(now);
+    let due = sut.next_update_at(now);
 
     assert!(due == now);
 }
@@ -120,11 +121,11 @@ fn the_next_update_is_due_at_the_next_flush_but_not_before_now(
     #[case] wait_ms: u64,
 ) {
     let start = Instant::now();
-    let (mut sut, _) = stream(true);
+    let (mut sut, _) = stream(Latency::Low);
     sut.update_at(start).unwrap();
     let now = start + ms(elapsed_ms);
 
-    let due = sut.check_at(now);
+    let due = sut.next_update_at(now);
 
     assert!(due == now + ms(wait_ms));
 }
@@ -133,7 +134,7 @@ fn the_next_update_is_due_at_the_next_flush_but_not_before_now(
 // сессии, поэтому повтор ждёт ещё 100 мс по часам Instant.
 #[test]
 fn switching_to_instants_keeps_the_session_time() {
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.send(b"A").unwrap();
     let millis = push_times(&mut sut, &out, [5_000, 5_100], 0, b"A");
     let switched = Instant::now();

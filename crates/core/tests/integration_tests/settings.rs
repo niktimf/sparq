@@ -5,7 +5,7 @@ use assert2::{assert, check};
 use rstest::rstest;
 use sparq_core::{CongestionControl, ConversationId, FastResend, Latency, Session, Settings};
 
-use crate::support::drain;
+use crate::support::{drain, low_latency};
 
 fn after(acks: u32) -> FastResend {
     FastResend::After(NonZeroU32::new(acks).unwrap())
@@ -29,36 +29,20 @@ fn a_new_session_reports_the_kcp_defaults() {
 }
 
 #[test]
-fn nodelay_arguments_map_to_the_named_settings() {
+fn the_interval_and_fast_resend_setters_change_only_their_settings() {
     let mut sut = Session::new(ConversationId::new(1));
+    sut.set_settings(low_latency());
 
-    sut.set_nodelay(true, 20, 2, true);
+    sut.set_interval(Duration::from_millis(30));
+    sut.set_fast_resend(after(3));
 
     check!(
         sut.settings()
             == Settings {
                 latency: Latency::Low,
-                interval: Duration::from_millis(20),
-                fast_resend: after(2),
-                congestion_control: CongestionControl::Disabled,
-            }
-    );
-}
-
-#[test]
-fn a_negative_resend_keeps_the_threshold_and_a_negative_interval_is_the_shortest() {
-    let mut sut = Session::new(ConversationId::new(1));
-    sut.set_fast_resend(3);
-
-    sut.set_nodelay(false, -1, -1, false);
-
-    check!(
-        sut.settings()
-            == Settings {
-                latency: Latency::Normal,
-                interval: Duration::from_millis(10),
+                interval: Duration::from_millis(30),
                 fast_resend: after(3),
-                congestion_control: CongestionControl::Enabled,
+                congestion_control: CongestionControl::Disabled,
             }
     );
 }
@@ -93,7 +77,7 @@ fn the_interval_from_settings_schedules_the_next_update() {
     sut.set_settings(settings);
     let _ = sut.update(0).unwrap();
 
-    let wait = sut.check(0);
+    let wait = sut.update_delay(0);
 
     check!(wait == 40);
 }
@@ -102,7 +86,7 @@ fn the_interval_from_settings_schedules_the_next_update() {
 fn the_default_session_preserves_message_boundaries_in_conversation_zero() {
     let mut sut = Session::default();
     let mut peer = Session::new(ConversationId::new(0));
-    sut.set_nodelay(true, 20, 0, true);
+    sut.set_settings(low_latency());
     sut.send(b"A").unwrap();
     sut.send(b"BC").unwrap();
 

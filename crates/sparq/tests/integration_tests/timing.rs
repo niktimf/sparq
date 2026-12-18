@@ -1,13 +1,13 @@
 use assert2::{assert, check};
 use proptest::collection::vec;
-use proptest::prelude::{any, prop_assert, prop_assert_eq, proptest};
+use proptest::prelude::{any, prop_assert, prop_assert_eq, prop_oneof, proptest, Just};
 use rstest::rstest;
-use sparq::{ConversationId, Error, Kcp};
+use sparq::{ConversationId, Error, Kcp, Latency, Settings};
 
 use crate::support::expect::{expect_message, one_packet};
 use crate::support::outbox::Outbox;
 use crate::support::segment::{number, Segment};
-use crate::support::sessions::stream;
+use crate::support::sessions::{low_latency, stream};
 use crate::support::timers::{push_times, retry_offsets};
 
 // На этой границе меняется знаковый бит часов. Вторая граница равна нулю.
@@ -23,11 +23,11 @@ fn next_flush_is_due_at_the_clock_boundary(
     #[case] expected_ms: u32,
     #[values(HALF_TURN, 0_u32)] boundary: u32,
 ) {
-    let (mut sut, _) = stream(true);
+    let (mut sut, _) = stream(Latency::Low);
     let start = boundary.wrapping_sub(20);
     sut.update(start).unwrap();
 
-    let delay = sut.check(start.wrapping_add(elapsed_ms));
+    let delay = sut.update_delay(start.wrapping_add(elapsed_ms));
 
     assert!(delay == expected_ms);
 }
@@ -45,20 +45,20 @@ fn an_expired_retry_timer_moves_the_wakeup_to_the_next_flush(
     #[case] expected_ms: u32,
     #[values(200_u32, HALF_TURN, 0_u32)] deadline: u32,
 ) {
-    let (mut sut, _) = stream(true);
+    let (mut sut, _) = stream(Latency::Low);
     let start = deadline.wrapping_sub(200);
     sut.send(b"A").unwrap();
     sut.update(start).unwrap();
     sut.update(deadline.wrapping_sub(10)).unwrap();
 
-    let delay = sut.check(start.wrapping_add(elapsed_ms));
+    let delay = sut.update_delay(start.wrapping_add(elapsed_ms));
 
     assert!(delay == expected_ms);
 }
 
 #[test]
 fn one_expired_timer_skips_a_second_deadline_before_the_next_flush() {
-    let (mut sut, _) = stream(true);
+    let (mut sut, _) = stream(Latency::Low);
     sut.send(b"A").unwrap();
     sut.update(0).unwrap();
     sut.update(200).unwrap(); // Следующий срок A в 500 мс.
@@ -66,7 +66,7 @@ fn one_expired_timer_skips_a_second_deadline_before_the_next_flush() {
     sut.update(310).unwrap(); // Срок B в 510 мс.
     sut.update(495).unwrap();
 
-    let delay = sut.check(500);
+    let delay = sut.update_delay(500);
 
     assert!(delay == 15);
 }
@@ -75,16 +75,19 @@ fn one_expired_timer_skips_a_second_deadline_before_the_next_flush() {
 fn a_timeout_between_flushes_retransmits_only_at_the_next_flush() {
     let output = Outbox::default();
     let mut sut = Kcp::new(ConversationId::new(7), output.clone());
-    sut.set_nodelay(false, 20, 0, true);
+    sut.set_settings(Settings {
+        latency: Latency::Normal,
+        ..low_latency()
+    });
     sut.send(b"A").unwrap();
     let first = push_times(&mut sut, &output, (0..=220).step_by(20), 0, b"A");
     assert!(first == [0]);
-    assert!(sut.check(220) == 5);
+    assert!(sut.update_delay(220) == 5);
 
     sut.update(225).unwrap();
 
     check!(output.take().is_empty());
-    check!(sut.check(225) == 15);
+    check!(sut.update_delay(225) == 15);
     let retries = push_times(&mut sut, &output, [239, 240], 0, b"A");
     assert!(retries == [240]);
 }
@@ -99,7 +102,7 @@ fn the_first_retry_keeps_its_deadline_across_the_clock_boundary(
     #[case] expected_ms: &[u32],
     #[values(HALF_TURN, 0_u32)] boundary: u32,
 ) {
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     let start = boundary.wrapping_sub(100);
     sut.send(b"A").unwrap();
 
@@ -117,7 +120,7 @@ fn the_second_retry_keeps_its_longer_deadline_across_the_clock_boundary(
     #[case] expected_ms: &[u32],
     #[values(HALF_TURN, 0_u32)] boundary: u32,
 ) {
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     let retry = boundary.wrapping_sub(150);
     let start = retry.wrapping_sub(200);
     sut.send(b"A").unwrap();
@@ -128,10 +131,10 @@ fn the_second_retry_keeps_its_longer_deadline_across_the_clock_boundary(
 }
 
 #[rstest]
-#[case::normal(false)]
-#[case::nodelay(true)]
-fn an_hour_without_acks_never_leaves_a_gap_longer_than_a_minute(#[case] nodelay: bool) {
-    let (mut sut, out) = stream(nodelay);
+#[case::normal(Latency::Normal)]
+#[case::low_latency(Latency::Low)]
+fn an_hour_without_acks_never_leaves_a_gap_longer_than_a_minute(#[case] latency: Latency) {
+    let (mut sut, out) = stream(latency);
     sut.send(b"A").unwrap();
 
     let mut sent = push_times(&mut sut, &out, (0..=3_600_000).step_by(1000), 0, b"A");
@@ -145,7 +148,7 @@ fn an_hour_without_acks_never_leaves_a_gap_longer_than_a_minute(#[case] nodelay:
 
 #[test]
 fn an_unacknowledged_segment_is_sent_at_every_hourly_tick_for_sixty_days() {
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.send(b"A").unwrap();
     let ticks: Vec<_> = (0..=60 * 24_u32)
         .map(|hour| hour.wrapping_mul(3_600_000))
@@ -164,7 +167,7 @@ fn an_unacknowledged_segment_is_sent_at_every_hourly_tick_for_sixty_days() {
 #[case::after_sign_change(HALF_TURN + 1)]
 #[case::before_wrap(u32::MAX)]
 fn an_ack_stamped_at_half_a_turn_still_allows_the_next_update_and_delivery(#[case] now: u32) {
-    let (mut sut, _) = stream(true);
+    let (mut sut, _) = stream(Latency::Low);
     sut.update(now).unwrap();
     sut.input(&Segment::ack(0, HALF_TURN).encode()).unwrap();
 
@@ -183,7 +186,7 @@ fn the_largest_measurable_round_trip_limits_the_next_timeout_to_a_minute(
     #[case] expected_ms: &[u32],
     #[values(1, 2)] acks: usize,
 ) {
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.update(10_000).unwrap();
     let ts = 10_000_u32.wrapping_sub(HALF_TURN - 1);
     sut.input(&Segment::ack(0, ts).encode().repeat(acks))
@@ -204,7 +207,7 @@ fn a_thirteen_millisecond_round_trip_sets_a_thirty_seven_millisecond_timeout(
     #[case] elapsed_ms: u32,
     #[case] expected_ms: &[u32],
 ) {
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.update(10_000).unwrap();
     sut.update(10_013).unwrap();
     sut.input(&Segment::ack(0, 10_000).encode()).unwrap();
@@ -216,11 +219,11 @@ fn a_thirteen_millisecond_round_trip_sets_a_thirty_seven_millisecond_timeout(
 }
 
 #[rstest]
-#[case::nodelay(true)]
-#[case::normal(false)]
-fn after_a_twenty_second_round_trip_both_retries_are_one_minute_apart(#[case] nodelay: bool) {
-    let (mut alice, to_bob) = stream(nodelay);
-    let (mut bob, to_alice) = stream(nodelay);
+#[case::low_latency(Latency::Low)]
+#[case::normal(Latency::Normal)]
+fn after_a_twenty_second_round_trip_both_retries_are_one_minute_apart(#[case] latency: Latency) {
+    let (mut alice, to_bob) = stream(latency);
+    let (mut bob, to_alice) = stream(latency);
     alice.send(b"A").unwrap();
     alice.update(0).unwrap();
     bob.input(&one_packet(&to_bob)).unwrap();
@@ -232,7 +235,7 @@ fn after_a_twenty_second_round_trip_both_retries_are_one_minute_apart(#[case] no
     }
     drop(to_bob.take());
     alice.input(&ack).unwrap();
-    assert!(alice.wait_snd() == 0);
+    assert!(alice.pending_segments() == 0);
     alice.send(b"B").unwrap();
 
     let sent = push_times(&mut alice, &to_bob, (20_020..=150_000).step_by(20), 1, b"B");
@@ -246,10 +249,10 @@ proptest! {
         start in number(),
         elapsed_ms in 0..=40_u32,
     ) {
-        let (mut sut, _) = stream(true);
+        let (mut sut, _) = stream(Latency::Low);
         sut.update(start).unwrap();
 
-        let delay = sut.check(start.wrapping_add(elapsed_ms));
+        let delay = sut.update_delay(start.wrapping_add(elapsed_ms));
 
         prop_assert_eq!(delay, 20_u32.saturating_sub(elapsed_ms));
     }
@@ -257,14 +260,14 @@ proptest! {
     #[test]
     fn every_update_schedules_a_positive_wait_within_one_interval(
         start in number(),
-        nodelay in any::<bool>(),
+        latency in prop_oneof![Just(Latency::Normal), Just(Latency::Low)],
         segments in vec(Segment::any_from_peer(), 0..=4),
         steps in vec((0..=40_u32, any::<bool>()), 1..=40),
     ) {
-        let (mut sut, _) = stream(nodelay);
+        let (mut sut, _) = stream(latency);
         sut.send(b"A").unwrap();
         sut.update(start).unwrap();
-        prop_assert!((1..=20).contains(&sut.check(start)));
+        prop_assert!((1..=20).contains(&sut.update_delay(start)));
         for segment in segments {
             // Неизвестная команда тоже не должна останавливать таймер.
             if let Err(error) = sut.input(&segment.encode()) {
@@ -279,7 +282,7 @@ proptest! {
             }
             now = now.wrapping_add(gap);
             sut.update(now).unwrap();
-            let delay = sut.check(now);
+            let delay = sut.update_delay(now);
             prop_assert!((1..=20).contains(&delay), "at {} ms: delay {} ms", now, delay);
         }
     }

@@ -1,14 +1,15 @@
 use std::io::{self, ErrorKind, Write};
+use std::num::NonZeroU32;
 
 use assert2::{assert, check};
 use rstest::rstest;
-use sparq::{get_sn, ConversationId, Error, Kcp, KCP_OVERHEAD};
+use sparq::{get_sn, ConversationId, Error, Kcp, Latency, KCP_OVERHEAD};
 
 use crate::support::expect::{expect_empty, expect_message, one_packet};
 use crate::support::outbox::Outbox;
 use crate::support::payload::payload;
 use crate::support::segment::{numbers, Segment, PUSH};
-use crate::support::sessions::{session, stream};
+use crate::support::sessions::{low_latency, session, stream};
 
 #[test]
 fn the_default_session_queues_separate_messages_on_conversation_zero() {
@@ -19,10 +20,10 @@ fn the_default_session_queues_separate_messages_on_conversation_zero() {
 
     check!(sut.conversation_id() == ConversationId::new(0));
     check!(!sut.is_stream());
-    check!(sut.wait_snd() == 2);
+    check!(sut.pending_segments() == 2);
     check!(sut.mtu() == 1400);
-    check!(sut.snd_wnd() == 32);
-    check!(sut.rcv_wnd() == 128);
+    check!(sut.send_window() == 32);
+    check!(sut.receive_window() == 128);
 }
 
 #[rstest]
@@ -62,7 +63,7 @@ fn a_too_large_mtu_leaves_the_previous_limits_in_force(#[case] mtu: usize) {
 #[case::above_minimum(51, 27)]
 fn a_small_mtu_splits_off_the_first_byte_beyond_the_limit(#[case] mtu: usize, #[case] mss: usize) {
     let (mut sut, out) = session();
-    sut.set_nodelay(true, 20, 0, true);
+    sut.set_settings(low_latency());
     sut.set_mtu(mtu).unwrap();
     sut.send(&vec![1; mss + 1]).unwrap();
 
@@ -76,7 +77,7 @@ fn a_small_mtu_splits_off_the_first_byte_beyond_the_limit(#[case] mtu: usize, #[
 
 #[test]
 fn shrinking_the_mtu_keeps_an_oversized_queued_segment_intact() {
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     let data = payload(27);
     sut.send(&data).unwrap();
 
@@ -90,7 +91,7 @@ fn shrinking_the_mtu_keeps_an_oversized_queued_segment_intact() {
 }
 
 fn two_batches_of_acks() -> (Kcp<Outbox>, Outbox) {
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.set_mtu(3 * KCP_OVERHEAD).unwrap();
     sut.update(0).unwrap();
     // Пропуск сегмента 0 сохраняет исходные окно и una.
@@ -119,7 +120,7 @@ fn the_last_full_ack_batch_survives_an_early_update_until_a_full_flush() {
 
 #[test]
 fn queued_data_survives_a_flush_before_the_first_update() {
-    let (mut sut, out) = stream(true);
+    let (mut sut, out) = stream(Latency::Low);
     sut.send(b"A").unwrap();
 
     assert!(let Err(Error::NeedUpdate) = sut.flush());
@@ -133,7 +134,7 @@ fn queued_data_survives_a_flush_before_the_first_update() {
 fn a_writer_full_after_the_header_reports_a_short_write() {
     let mut header = [0; KCP_OVERHEAD];
     let mut sut = Kcp::new(ConversationId::new(7), header.as_mut_slice());
-    sut.set_nodelay(true, 20, 0, true);
+    sut.set_settings(low_latency());
     sut.send(b"A").unwrap();
 
     let result = sut.update(0);
@@ -173,7 +174,7 @@ fn three_full_segments_reach_the_peer_once_after_the_first_write_fails() {
         },
     );
     let (mut bob, acks) = session();
-    alice.set_nodelay(true, 20, 0, true);
+    alice.set_settings(low_latency());
     let message = payload(3 * alice.mss());
     alice.send(&message).unwrap();
 
@@ -193,7 +194,7 @@ fn three_full_segments_reach_the_peer_once_after_the_first_write_fails() {
     for ack in acks.take() {
         alice.input(&ack).unwrap();
     }
-    assert!(alice.wait_snd() == 1);
+    assert!(alice.pending_segments() == 1);
 
     alice.update(200).unwrap();
     let retry = one_packet(&packets);
@@ -205,8 +206,8 @@ fn three_full_segments_reach_the_peer_once_after_the_first_write_fails() {
 
 #[test]
 fn the_link_is_dead_when_the_segment_reaches_its_transmission_limit() {
-    let (mut sut, out) = stream(true);
-    sut.set_maximum_resend_times(2);
+    let (mut sut, out) = stream(Latency::Low);
+    sut.set_max_transmissions(NonZeroU32::new(2).unwrap());
     sut.send(b"A").unwrap();
     sut.update(0).unwrap();
     assert!(numbers(&out, PUSH) == [0]);
@@ -227,13 +228,13 @@ mod asynchronous {
 
     use assert2::assert;
     use rstest::rstest;
-    use sparq::{get_sn, ConversationId, Error, Kcp, KCP_OVERHEAD};
+    use sparq::{get_sn, ConversationId, Error, Kcp, Latency, KCP_OVERHEAD};
     use tokio::io::{duplex, AsyncReadExt};
 
     use super::{ack_batch, two_batches_of_acks};
     use crate::support::expect::{expect_message, one_packet};
     use crate::support::segment::{Segment, PUSH};
-    use crate::support::sessions::{session, stream};
+    use crate::support::sessions::{low_latency, session, stream, widen_windows};
 
     #[track_caller]
     fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -261,8 +262,8 @@ mod asynchronous {
         // В канал входят первая датаграмма и половина второй.
         let (writer, mut reader) = duplex(75);
         let mut sut = Kcp::new(ConversationId::new(7), writer);
-        sut.set_nodelay(true, 20, 0, true);
-        sut.set_wndsize(1024, 1024);
+        sut.set_settings(low_latency());
+        widen_windows(&mut sut);
         sut.set_mtu(50).unwrap();
         for byte in *b"ABC" {
             sut.send(&[byte; 26]).unwrap();
@@ -301,7 +302,7 @@ mod asynchronous {
         let (writer, reader) = duplex(256);
         drop(reader);
         let mut sut = Kcp::new(ConversationId::new(7), writer);
-        sut.set_nodelay(true, 20, 0, true);
+        sut.set_settings(low_latency());
         sut.send(b"A").unwrap();
 
         let result = ready(sut.async_update(0));
@@ -314,7 +315,7 @@ mod asynchronous {
     fn a_blocked_write_resumes_after_the_header_without_repeating_it() {
         let (writer, mut reader) = duplex(KCP_OVERHEAD);
         let mut sut = Kcp::new(ConversationId::new(7), writer);
-        sut.set_nodelay(true, 20, 0, true);
+        sut.set_settings(low_latency());
         sut.send(b"ping").unwrap();
         let mut packet = vec![0; KCP_OVERHEAD];
         let mut cx = Context::from_waker(Waker::noop());
@@ -335,11 +336,11 @@ mod asynchronous {
     }
 
     #[rstest]
-    #[case::normal(false)]
-    #[case::nodelay(true)]
-    fn a_twenty_second_ack_delay_keeps_retries_one_minute_apart(#[case] nodelay: bool) {
-        let (mut alice, to_bob) = stream(nodelay);
-        let (mut bob, to_alice) = stream(nodelay);
+    #[case::normal(Latency::Normal)]
+    #[case::low_latency(Latency::Low)]
+    fn a_twenty_second_ack_delay_keeps_retries_one_minute_apart(#[case] latency: Latency) {
+        let (mut alice, to_bob) = stream(latency);
+        let (mut bob, to_alice) = stream(latency);
         alice.send(b"A").unwrap();
         ready(alice.async_update(0)).unwrap();
         bob.input(&one_packet(&to_bob)).unwrap();
@@ -350,7 +351,7 @@ mod asynchronous {
         }
         drop(to_bob.take());
         alice.input(&ack).unwrap();
-        assert!(alice.wait_snd() == 0);
+        assert!(alice.pending_segments() == 0);
         alice.send(b"B").unwrap();
 
         let sent: Vec<_> = (20_020..=150_000)

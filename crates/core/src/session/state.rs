@@ -1,3 +1,4 @@
+use std::num::{NonZeroU16, NonZeroU32};
 use std::time::{Duration, Instant};
 
 use sparq_wire::KCP_OVERHEAD;
@@ -65,19 +66,19 @@ impl Session {
         Ok(())
     }
 
-    /// Get MTU
+    /// The maximum transmission unit in bytes.
     #[inline]
     pub fn mtu(&self) -> usize {
         self.datagram.mtu().get()
     }
 
-    /// Maximum Segment Size
+    /// The largest payload of one segment in bytes.
     #[inline]
     pub fn mss(&self) -> usize {
         self.datagram.mtu().mss()
     }
 
-    /// KCP header size
+    /// Size of a segment header in bytes.
     #[inline]
     pub fn header_len() -> usize {
         KCP_OVERHEAD
@@ -89,21 +90,10 @@ impl Session {
         self.mode == Mode::Stream
     }
 
-    /// Set the update interval in milliseconds, clamped to 10..=5000.
-    pub fn set_interval(&mut self, interval: u32) {
-        self.clock
-            .set_interval(Duration::from_millis(u64::from(interval)));
-    }
-
-    /// Set the latency mode and update interval in milliseconds.
-    ///
-    /// A positive `resend` sets the fast resend threshold. Zero disables it
-    /// and a negative value leaves it unchanged. Set `nc` to disable
-    /// congestion control. A negative `interval` selects the shortest one.
-    /// See [`Settings`] for the named form.
-    pub fn set_nodelay(&mut self, nodelay: bool, interval: i32, resend: i32, nc: bool) {
-        let settings = self.settings().with_nodelay(nodelay, interval, resend, nc);
-        self.set_settings(settings);
+    /// Set the time between flushes, clamped to 10 ms..=5 s with
+    /// millisecond precision.
+    pub fn set_interval(&mut self, interval: Duration) {
+        self.clock.set_interval(interval);
     }
 
     /// Current retransmission and flush settings.
@@ -112,65 +102,67 @@ impl Session {
     }
 
     /// Apply `settings`. The latency resets the minimum retransmission
-    /// timeout set by [`Self::set_rx_minrto`].
+    /// timeout set by [`Self::set_minimum_timeout`].
     pub fn set_settings(&mut self, settings: Settings) {
         self.outgoing.apply(settings);
         self.clock.set_interval(settings.interval);
     }
 
-    /// Set the minimum retransmission timeout in milliseconds.
+    /// Set the lower bound of the retransmission timeout until the next
+    /// [`Self::set_settings`].
     #[inline]
-    pub fn set_rx_minrto(&mut self, rto: u32) {
-        self.outgoing
-            .set_minimum_timeout(Duration::from_millis(u64::from(rto)));
+    pub fn set_minimum_timeout(&mut self, minimum: Duration) {
+        self.outgoing.set_minimum_timeout(minimum);
     }
 
-    /// Set the fast resend threshold; zero disables fast resend.
+    /// Set when a segment is resent after ACKs for later segments.
     #[inline]
-    pub fn set_fast_resend(&mut self, fr: u32) {
-        self.outgoing.set_fast_resend(FastResend::from(fr));
+    pub fn set_fast_resend(&mut self, fast_resend: FastResend) {
+        self.outgoing.set_fast_resend(fast_resend);
     }
 
-    /// Set window sizes in segments. Zero leaves a window unchanged.
-    /// The receive window holds at least 128 segments.
-    pub fn set_wndsize(&mut self, sndwnd: u16, rcvwnd: u16) {
-        if sndwnd > 0 {
-            self.outgoing.set_window(sndwnd);
-        }
-
-        if rcvwnd > 0 {
-            self.receiver.set_window(rcvwnd.max(Receiver::MIN_WINDOW));
-        }
+    /// Set the most segments in flight (default 32).
+    #[inline]
+    pub fn set_send_window(&mut self, window: NonZeroU16) {
+        self.outgoing.set_window(window.get());
     }
 
-    /// `snd_wnd` Send window
+    /// Set the most segments waiting for the application, at least 128
+    /// (default 128). Segments that already arrived and fit the larger
+    /// window join the receive queue at once.
+    pub fn set_receive_window(&mut self, window: u16) {
+        self.receiver.set_window(window.max(Receiver::MIN_WINDOW));
+    }
+
+    /// The most segments in flight.
     #[inline]
-    pub fn snd_wnd(&self) -> u16 {
+    pub fn send_window(&self) -> u16 {
         self.outgoing.window()
     }
 
-    /// `rcv_wnd` Receive window
+    /// The most segments waiting for the application.
     #[inline]
-    pub fn rcv_wnd(&self) -> u16 {
+    pub fn receive_window(&self) -> u16 {
         self.receiver.window()
     }
 
     /// Number of queued and unacknowledged segments.
     #[inline]
-    pub fn wait_snd(&self) -> usize {
+    pub fn pending_segments(&self) -> usize {
         self.outgoing.waiting()
     }
 
-    /// Get `rmt_wnd`, remote window size
+    /// Free receive window last advertised by the peer, in segments.
     #[inline]
-    pub fn rmt_wnd(&self) -> u16 {
+    pub fn remote_window(&self) -> u16 {
         self.outgoing.remote_window()
     }
 
-    /// Set maximum resend times
+    /// Set how many times one segment may be sent before the link counts
+    /// as dead (default 20).
     #[inline]
-    pub fn set_maximum_resend_times(&mut self, dead_link: u32) {
-        self.outgoing.set_dead_link(dead_link);
+    pub fn set_max_transmissions(&mut self, transmissions: NonZeroU32) {
+        self.outgoing.set_max_transmissions(transmissions);
     }
 
     /// Whether a segment reached the transmission limit.
@@ -191,11 +183,6 @@ impl Session {
     pub fn send(&mut self, buf: &[u8]) -> KcpResult<usize> {
         let mss = self.mss();
         self.outgoing.enqueue(buf, mss, self.mode)
-    }
-
-    /// Move contiguous segments into the receive queue while space remains.
-    pub fn move_buf(&mut self) {
-        self.receiver.move_ready();
     }
 
     /// Copy the next message into `buf` and return its size in bytes.
@@ -234,7 +221,7 @@ impl Session {
     /// Returns [`Error::NoMessage`](crate::Error::NoMessage) for an empty
     /// queue or [`Error::IncompleteMessage`](crate::Error::IncompleteMessage)
     /// while more fragments are needed.
-    pub fn peeksize(&self) -> KcpResult<usize> {
+    pub fn next_message_len(&self) -> KcpResult<usize> {
         self.receiver.peek_size()
     }
 
@@ -257,7 +244,7 @@ impl Session {
 
     /// Set the clock in milliseconds and flush if the deadline has arrived.
     /// Before the deadline the returned [`Flush`] has no datagrams.
-    /// See [`Self::check`] for scheduling the next update.
+    /// See [`Self::update_delay`] for scheduling the next update.
     ///
     /// The session's time advances by the difference from the previous
     /// `current`, which may wrap past `u32::MAX`. A clock that went back,
@@ -274,7 +261,7 @@ impl Session {
     /// Like [`Self::update`] with a monotonic clock. The session's time
     /// advances by the time since the previous `now`, however long it is,
     /// and header timestamps count milliseconds from the first update.
-    /// See [`Self::check_at`] for scheduling the next update.
+    /// See [`Self::next_update_at`] for scheduling the next update.
     ///
     /// Switching between `update` and `update_at` does not advance the
     /// session's time.
@@ -305,7 +292,7 @@ impl Session {
 
     /// Return the delay in milliseconds until the next [`Self::update`].
     /// Recompute after receiving a datagram or queuing more data.
-    pub fn check(&self, current: u32) -> u32 {
+    pub fn update_delay(&self, current: u32) -> u32 {
         let current = Timestamp::from_millis(current);
         let wait = self.wait(Reading::Millis(current));
         ceil_millis(wait)
@@ -313,7 +300,7 @@ impl Session {
 
     /// Return when [`Self::update_at`] is next due, not earlier than `now`.
     /// Recompute after receiving a datagram or queuing more data.
-    pub fn check_at(&self, now: Instant) -> Instant {
+    pub fn next_update_at(&self, now: Instant) -> Instant {
         let wait = self.wait(Reading::Instant(now));
         now.checked_add(wait).unwrap_or(now)
     }
@@ -344,11 +331,13 @@ mod tests {
     use assert2::{assert, check};
     use rstest::rstest;
 
+    use std::time::Duration;
+
     use crate::incoming::Receiver;
     use crate::outgoing::Outgoing;
     use crate::serial::SequenceNumber;
     use crate::wire::get_sn;
-    use crate::{ConversationId, Flush, Session};
+    use crate::{CongestionControl, ConversationId, FastResend, Flush, Latency, Session, Settings};
 
     const FIRST: u32 = u32::MAX - 1;
 
@@ -380,9 +369,14 @@ mod tests {
         let first = SequenceNumber::from(FIRST);
         sut.outgoing = Outgoing::new(first);
         sut.set_mtu(256).unwrap();
-        sut.set_nodelay(true, 20, 0, true);
+        sut.set_settings(Settings {
+            latency: Latency::Low,
+            interval: Duration::from_millis(20),
+            fast_resend: FastResend::Off,
+            congestion_control: CongestionControl::Disabled,
+        });
         let mut peer = Session::new_stream(ConversationId::new(7));
-        peer.receiver = Receiver::new(first, peer.rcv_wnd());
+        peer.receiver = Receiver::new(first, peer.receive_window());
         sut.send(&vec![0; 4 * sut.mss()]).unwrap();
         let packets = take_packets(sut.update(0).unwrap());
         assert!(numbers(&packets) == [FIRST, u32::MAX, 0, 1]);
@@ -393,7 +387,7 @@ mod tests {
         sut.input(ack).unwrap();
         let retries = take_packets(sut.update(200).unwrap());
 
-        check!(sut.wait_snd() == 3);
+        check!(sut.pending_segments() == 3);
         check!(numbers(&retries) == expected);
     }
 }

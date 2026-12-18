@@ -1,7 +1,20 @@
+use std::time::Duration;
+
 use assert2::assert;
 use bytes::BytesMut;
 use sparq_core::wire::{Command, Header, Segment};
-use sparq_core::{Error, Flush, Session};
+use sparq_core::{CongestionControl, Error, FastResend, Flush, Latency, Session, Settings};
+
+/// Low latency, flushes every 20 ms, no fast resend and no congestion
+/// window.
+pub(crate) fn low_latency() -> Settings {
+    Settings {
+        latency: Latency::Low,
+        interval: Duration::from_millis(20),
+        fast_resend: FastResend::Off,
+        congestion_control: CongestionControl::Disabled,
+    }
+}
 
 pub(crate) fn packet(wnd: u16, headers: &[(Command, u32, u32)]) -> Vec<u8> {
     let mut bytes = BytesMut::new();

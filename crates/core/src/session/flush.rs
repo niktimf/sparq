@@ -70,11 +70,15 @@ enum Resume {
 ///
 /// # Examples
 /// ```
-/// use sparq_core::{ConversationId, Session};
+/// use sparq_core::{CongestionControl, ConversationId, Session, Settings};
 ///
 /// let mut sender = Session::new(ConversationId::new(1));
 /// let mut peer = Session::new(ConversationId::new(1));
-/// sender.set_nodelay(true, 10, 0, true);
+/// // With congestion control the first flush only opens the window.
+/// sender.set_settings(Settings {
+///     congestion_control: CongestionControl::Disabled,
+///     ..Settings::default()
+/// });
 /// sender.send(b"hello")?;
 ///
 /// let mut flush = sender.update(0)?;
@@ -82,7 +86,7 @@ enum Resume {
 ///     peer.input(packet)?;
 ///     flush.advance()?;
 /// }
-/// assert_eq!(peer.peeksize()?, 5);
+/// assert_eq!(peer.next_message_len()?, 5);
 /// # Ok::<(), sparq_core::Error>(())
 /// ```
 #[derive(Debug)]

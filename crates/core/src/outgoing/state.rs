@@ -1,3 +1,4 @@
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use log::trace;
@@ -38,7 +39,7 @@ pub(crate) struct Outgoing {
     fast_resend: FastResend,
     congestion_control: CongestionControl,
     /// Transmissions of one segment after which the link counts as dead.
-    dead_link: u32,
+    max_transmissions: NonZeroU32,
     link: Link,
     /// Retransmissions after a timeout, kept for diagnostics.
     timeouts: u32,
@@ -46,7 +47,7 @@ pub(crate) struct Outgoing {
 
 impl Outgoing {
     const DEFAULT_WINDOW: u16 = 32;
-    const DEFAULT_DEAD_LINK: u32 = 20;
+    const DEFAULT_MAX_TRANSMISSIONS: NonZeroU32 = NonZeroU32::new(20).unwrap();
 
     /// Number segments starting from `first`.
     pub(crate) fn new(first: SequenceNumber) -> Self {
@@ -60,7 +61,7 @@ impl Outgoing {
             latency: Latency::default(),
             fast_resend: FastResend::default(),
             congestion_control: CongestionControl::default(),
-            dead_link: Self::DEFAULT_DEAD_LINK,
+            max_transmissions: Self::DEFAULT_MAX_TRANSMISSIONS,
             link: Link::Alive,
             timeouts: 0,
         }
@@ -115,8 +116,8 @@ impl Outgoing {
         self.fast_resend = fast_resend;
     }
 
-    pub(crate) fn set_dead_link(&mut self, transmissions: u32) {
-        self.dead_link = transmissions;
+    pub(crate) fn set_max_transmissions(&mut self, transmissions: NonZeroU32) {
+        self.max_transmissions = transmissions;
     }
 
     pub(crate) fn is_dead_link(&self) -> bool {
@@ -238,7 +239,7 @@ impl Outgoing {
         let dead = batch
             .prepared()
             .and_then(|index| self.sender.get(index))
-            .is_some_and(|segment| segment.attempts() >= self.dead_link);
+            .is_some_and(|segment| segment.attempts() >= self.max_transmissions.get());
         if dead {
             self.link = Link::Dead;
         }
