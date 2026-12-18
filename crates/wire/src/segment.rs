@@ -44,7 +44,7 @@ impl Segment<'_> {
         let len = u32::try_from(self.payload.len()).map_err(|_| EncodeError(self.payload.len()))?;
         out.reserve(self.encoded_len());
         out.put_u32_le(self.header.conv);
-        out.put_u8(self.header.cmd as u8);
+        out.put_u8(u8::from(self.header.cmd));
         out.put_u8(self.header.frg);
         out.put_u16_le(self.header.wnd);
         out.put_u32_le(self.header.ts);
@@ -66,7 +66,7 @@ impl Segment<'_> {
 /// use sparq_wire::{decode, Command, KCP_OVERHEAD};
 ///
 /// let mut datagram = [0; KCP_OVERHEAD + 3];
-/// datagram[4] = Command::Push as u8;
+/// datagram[4] = u8::from(Command::Push);
 /// datagram[20] = 2; // Two payload bytes, little-endian length.
 /// datagram[KCP_OVERHEAD..].copy_from_slice(b"hi!");
 ///

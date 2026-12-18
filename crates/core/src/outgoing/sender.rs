@@ -94,18 +94,19 @@ impl Sender {
         }
     }
 
-    /// Number queued segments while they fit in `window` segments counted
-    /// from the oldest unacknowledged one.
+    /// Number queued segments while the flight size stays below `window`.
     pub(crate) fn admit(&mut self, window: u16) {
-        let end = self.unacknowledged().advance(window);
-        while self.next.is_before(end) {
-            let Some(queued) = self.queue.pop_front() else {
-                break;
-            };
-            let segment = OutgoingSegment::new(self.next, queued.remaining, queued.data);
-            self.in_flight.push_back(segment);
-            self.next = self.next.next();
-        }
+        let waiting = u16::try_from(self.queue.len()).unwrap_or(u16::MAX);
+        let count = window.saturating_sub(self.flight_size()).min(waiting);
+        let first = self.next;
+        let numbers = (0..count).map(|offset| first.advance(offset));
+        let admitted = self
+            .queue
+            .drain(..usize::from(count))
+            .zip(numbers)
+            .map(|(queued, sn)| OutgoingSegment::new(sn, queued.remaining, queued.data));
+        self.in_flight.extend(admitted);
+        self.next = first.advance(count);
     }
 
     /// Drop segments before `una`, which the peer has received.

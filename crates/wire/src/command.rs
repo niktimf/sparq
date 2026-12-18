@@ -14,16 +14,23 @@ pub enum Command {
     Wins = 84,
 }
 
+impl Command {
+    const ALL: [Self; 4] = [Self::Push, Self::Ack, Self::Wask, Self::Wins];
+}
+
+impl From<Command> for u8 {
+    fn from(command: Command) -> Self {
+        command as Self
+    }
+}
+
 impl TryFrom<u8> for Command {
     type Error = DecodeError;
 
     fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            v if v == Self::Push as u8 => Ok(Self::Push),
-            v if v == Self::Ack as u8 => Ok(Self::Ack),
-            v if v == Self::Wask as u8 => Ok(Self::Wask),
-            v if v == Self::Wins as u8 => Ok(Self::Wins),
-            _ => Err(DecodeError::UnsupportedCmd(value)),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|&command| u8::from(command) == value)
+            .ok_or(DecodeError::UnsupportedCmd(value))
     }
 }
