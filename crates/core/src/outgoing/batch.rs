@@ -89,15 +89,20 @@ impl SendBatch {
         }
     }
 
-    /// Shrink the congestion window after a loss and keep it open.
-    pub(super) fn finish(self, congestion: &mut CongestionWindow, in_flight: u32, mss: usize) {
+    /// The congestion window after this flush: shrunk after a loss, and
+    /// opened after the first flush.
+    pub(super) fn finish(
+        self,
+        congestion: CongestionWindow,
+        in_flight: u16,
+        mss: usize,
+    ) -> CongestionWindow {
         match self.outcome {
-            WindowOutcome::Unchanged => {}
+            WindowOutcome::Unchanged => congestion.opened(),
             WindowOutcome::FastResent { threshold } => {
-                congestion.on_fast_resend(in_flight, threshold.get(), mss);
+                CongestionWindow::after_fast_resend(in_flight, threshold, mss)
             }
-            WindowOutcome::Lost => congestion.on_timeout(self.send_window, mss),
+            WindowOutcome::Lost => CongestionWindow::after_timeout(self.send_window),
         }
-        congestion.ensure_open(mss);
     }
 }

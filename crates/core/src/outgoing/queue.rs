@@ -83,8 +83,12 @@ impl Sender {
     }
 
     /// Segments numbered but not yet acknowledged.
-    pub(crate) fn in_flight_count(&self) -> u32 {
-        self.next.distance_from(self.unacknowledged)
+    pub(crate) fn in_flight_count(&self) -> u16 {
+        // `admit` numbers segments only up to a u16 window past the oldest
+        // unacknowledged one, and that one never moves back, so the count
+        // fits in u16.
+        let count = self.next.distance_from(self.unacknowledged);
+        u16::try_from(count).unwrap_or(u16::MAX)
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<&OutgoingSegment> {

@@ -156,7 +156,7 @@ impl Outgoing {
 
     /// Grow the congestion window after the peer acknowledged new data.
     pub(crate) fn grow_window(&mut self, mss: usize) {
-        self.congestion.on_ack(self.sender.remote_window(), mss);
+        self.congestion = self.congestion.grow(self.sender.remote_window(), mss);
     }
 
     /// Report our receive window in the next flush.
@@ -241,6 +241,6 @@ impl Outgoing {
     /// written.
     pub(crate) fn finish_send(&mut self, batch: SendBatch, mss: usize) {
         let in_flight = self.sender.in_flight_count();
-        batch.finish(&mut self.congestion, in_flight, mss);
+        self.congestion = batch.finish(self.congestion, in_flight, mss);
     }
 }
