@@ -88,9 +88,12 @@ pub enum CongestionControl {
 /// ```
 /// use std::time::Duration;
 ///
-/// use sparq_core::{CongestionControl, FastResend, Latency, Session, Settings};
+/// use sparq_core::{
+///     CongestionControl, ConversationId, FastResend, Latency, Session,
+///     Settings,
+/// };
 ///
-/// let mut session = Session::new(1);
+/// let mut session = Session::new(ConversationId::new(1));
 /// // The same as `session.set_nodelay(true, 20, 2, true)`.
 /// session.set_settings(Settings {
 ///     latency: Latency::Low,

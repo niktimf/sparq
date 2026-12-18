@@ -17,7 +17,9 @@ sparq = { git = "https://github.com/niktimf/sparq", features = ["fastack-conserv
 ```
 
 Тип сессии доступен как `sparq::Kcp`. Метод `Kcp::new` сохраняет
-границы сообщений, а `Kcp::new_stream` работает с потоком байтов.
+границы сообщений, а `Kcp::new_stream` работает с потоком байтов. Оба
+принимают `ConversationId`, например `ConversationId::new(7)`: обе
+стороны должны использовать один и тот же идентификатор.
 
 - Вызовите `send`, чтобы поставить данные в очередь на отправку.
   В потоковом режиме проверяйте число принятых байтов. Если `send`
@@ -59,7 +61,8 @@ sparq = { git = "https://github.com/niktimf/sparq", features = ["fastack-conserv
 ## Работа с ядром
 
 Если приложение само отправляет датаграммы, подключите `sparq-core`
-из того же репозитория и создайте `Session::new(conv)`. Вызов
+из того же репозитория и создайте `Session::new(conv)`, где `conv`
+имеет тип `ConversationId`. Вызов
 `session.update_at(now)?` или `session.update(current)?` возвращает
 объект `Flush`, который на время отправки заимствует сессию.
 

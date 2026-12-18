@@ -1,13 +1,16 @@
 use std::error::Error as StdError;
 use std::io::{self, ErrorKind};
 
-use sparq_core::{wire, Error as CoreError};
+use sparq_core::{wire, ConversationId, Error as CoreError};
 
 /// KCP protocol errors
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("conv inconsistent, expected {0}, found {1}")]
-    ConvInconsistent(u32, u32),
+    #[error("conv inconsistent, expected {expected}, found {found}")]
+    ConvInconsistent {
+        expected: ConversationId,
+        found: ConversationId,
+    },
     #[error("invalid mtu {0}")]
     InvalidMtu(usize),
     #[error("invalid segment size {0}")]
@@ -37,8 +40,8 @@ pub enum Error {
 impl From<CoreError> for Error {
     fn from(error: CoreError) -> Self {
         match error {
-            CoreError::ConvInconsistent(expected, actual) => {
-                Self::ConvInconsistent(expected, actual)
+            CoreError::ConvInconsistent { expected, found } => {
+                Self::ConvInconsistent { expected, found }
             }
             CoreError::InvalidMtu(mtu) => Self::InvalidMtu(mtu),
             CoreError::InvalidSegmentSize(size) => Self::InvalidSegmentSize(size),
@@ -77,7 +80,7 @@ where
 impl From<Error> for io::Error {
     fn from(err: Error) -> io::Error {
         let kind = match err {
-            Error::ConvInconsistent(..) => ErrorKind::Other,
+            Error::ConvInconsistent { .. } => ErrorKind::Other,
             Error::InvalidMtu(..) => ErrorKind::Other,
             Error::InvalidSegmentSize(..) => ErrorKind::Other,
             Error::InvalidSegmentDataSize(..) => ErrorKind::Other,

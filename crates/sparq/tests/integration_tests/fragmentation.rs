@@ -1,6 +1,6 @@
 use assert2::{assert, check};
 use rstest::rstest;
-use sparq::{Error, Kcp};
+use sparq::{ConversationId, Error, Kcp};
 
 use crate::support::outbox::Outbox;
 use crate::support::payload::payload;
@@ -29,8 +29,8 @@ fn read_after_short_buffer(receiver: &mut Kcp<Outbox>, expected: &[u8]) {
 #[case::above_mss(MSS + 1, 2)]
 fn messages_keep_their_boundaries_across_fragments(#[case] len: usize, #[case] fragments: usize) {
     let out = Outbox::default();
-    let mut alice = Kcp::new(7, out.clone());
-    let mut bob = Kcp::new(7, Outbox::default());
+    let mut alice = Kcp::new(ConversationId::new(7), out.clone());
+    let mut bob = Kcp::new(ConversationId::new(7), Outbox::default());
     alice.set_mtu(MTU).unwrap();
     bob.set_mtu(MTU).unwrap();
     alice.set_nodelay(true, 20, 0, true);
@@ -52,8 +52,8 @@ fn messages_keep_their_boundaries_across_fragments(#[case] len: usize, #[case] f
 #[test]
 fn an_incomplete_message_waits_for_its_last_fragment() {
     let out = Outbox::default();
-    let mut alice = Kcp::new(7, out.clone());
-    let mut bob = Kcp::new(7, Outbox::default());
+    let mut alice = Kcp::new(ConversationId::new(7), out.clone());
+    let mut bob = Kcp::new(ConversationId::new(7), Outbox::default());
     alice.set_mtu(MTU).unwrap();
     bob.set_mtu(MTU).unwrap();
     alice.set_nodelay(true, 20, 0, true);
@@ -82,8 +82,8 @@ fn stream_bytes_can_be_read_before_the_next_segment_arrives(
     #[case] receiver_mtu: usize,
 ) {
     let out = Outbox::default();
-    let mut alice = Kcp::new_stream(7, out.clone());
-    let mut bob = Kcp::new_stream(7, Outbox::default());
+    let mut alice = Kcp::new_stream(ConversationId::new(7), out.clone());
+    let mut bob = Kcp::new_stream(ConversationId::new(7), Outbox::default());
     alice.set_mtu(MTU).unwrap();
     bob.set_mtu(receiver_mtu).unwrap();
     alice.set_nodelay(true, 20, 0, true);

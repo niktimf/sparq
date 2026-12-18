@@ -45,9 +45,10 @@
 - Тексты логов из C есть и в `conversation.rs`, `datagram.rs`,
   `flush.rs`, `input.rs`. `Mtu::try_from` пишет `debug!` только для одной
   из двух причин отказа.
-- `Error` хранит данные в безымянных полях: `ConvInconsistent(u32, u32)`,
-  `InvalidSegmentDataSize(usize, usize)`. Какое число ожидалось, а какое
-  пришло, видно только из текста сообщения.
+- `Error::InvalidSegmentDataSize(usize, usize)` хранит данные в
+  безымянных полях. Какое число ожидалось, а какое пришло, видно только
+  из текста сообщения. У `ConvInconsistent` поля уже названы: `expected`
+  и `found`.
 - `From<EncodeError> for Error` превращает любую ошибку кодирования в
   `UserBufTooBig`. Сейчас эта ветка недостижима: `Mtu` не допускает
   полезную нагрузку больше `u32::MAX`.

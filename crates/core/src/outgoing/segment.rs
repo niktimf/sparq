@@ -9,6 +9,7 @@ use super::rtt::RttEstimator;
 use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::{FastResend, Latency};
 use crate::time::Moment;
+use crate::ConversationId;
 
 /// Why a segment goes out in the current flush.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +22,7 @@ pub(crate) enum Transmission {
 /// What the session writes into every PUSH of one flush.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stamp {
-    pub(crate) conv: u32,
+    pub(crate) conv: ConversationId,
     pub(crate) now: Moment,
     /// Header time of `now`.
     pub(crate) ts: Timestamp,
@@ -114,7 +115,7 @@ impl OutgoingSegment {
     /// [`Self::prepare`] in that flush.
     pub(crate) fn as_segment(&self, stamp: &Stamp) -> Segment<'_> {
         let header = Header {
-            conv: stamp.conv,
+            conv: stamp.conv.get(),
             cmd: Command::Push,
             frg: self.remaining,
             wnd: stamp.window,

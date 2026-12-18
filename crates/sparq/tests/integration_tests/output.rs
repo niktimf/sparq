@@ -2,7 +2,7 @@ use std::io::{self, ErrorKind, Write};
 
 use assert2::{assert, check};
 use rstest::rstest;
-use sparq::{get_sn, Error, Kcp, KCP_OVERHEAD};
+use sparq::{get_sn, ConversationId, Error, Kcp, KCP_OVERHEAD};
 
 use crate::support::expect::{expect_empty, expect_message, one_packet};
 use crate::support::outbox::Outbox;
@@ -17,7 +17,7 @@ fn the_default_session_queues_separate_messages_on_conversation_zero() {
     sut.send(b"A").unwrap();
     sut.send(b"B").unwrap();
 
-    check!(sut.conv() == 0);
+    check!(sut.conv() == ConversationId::new(0));
     check!(!sut.is_stream());
     check!(sut.wait_snd() == 2);
     check!(sut.mtu() == 1400);
@@ -119,7 +119,7 @@ fn queued_data_survives_a_flush_before_the_first_update() {
 #[test]
 fn a_writer_full_after_the_header_reports_a_short_write() {
     let mut header = [0; KCP_OVERHEAD];
-    let mut sut = Kcp::new(7, header.as_mut_slice());
+    let mut sut = Kcp::new(ConversationId::new(7), header.as_mut_slice());
     sut.set_nodelay(true, 20, 0, true);
     sut.send(b"A").unwrap();
 
@@ -153,7 +153,7 @@ impl Write for FailFirstWrite {
 fn three_full_segments_reach_the_peer_once_after_the_first_write_fails() {
     let packets = Outbox::default();
     let mut alice = Kcp::new(
-        7,
+        ConversationId::new(7),
         FailFirstWrite {
             failed: false,
             output: packets.clone(),
@@ -214,7 +214,7 @@ mod asynchronous {
 
     use assert2::assert;
     use rstest::rstest;
-    use sparq::{get_sn, Error, Kcp, KCP_OVERHEAD};
+    use sparq::{get_sn, ConversationId, Error, Kcp, KCP_OVERHEAD};
     use tokio::io::{duplex, AsyncReadExt};
 
     use super::{ack_batch, two_batches_of_acks};
@@ -247,7 +247,7 @@ mod asynchronous {
     fn cancelling_the_second_write_repeats_it_and_leaves_the_third_to_its_timer() {
         // В канал входят первая датаграмма и половина второй.
         let (writer, mut reader) = duplex(75);
-        let mut sut = Kcp::new(7, writer);
+        let mut sut = Kcp::new(ConversationId::new(7), writer);
         sut.set_nodelay(true, 20, 0, true);
         sut.set_wndsize(1024, 1024);
         sut.set_mtu(50).unwrap();
@@ -287,7 +287,7 @@ mod asynchronous {
     fn a_closed_output_reports_the_original_write_error() {
         let (writer, reader) = duplex(256);
         drop(reader);
-        let mut sut = Kcp::new(7, writer);
+        let mut sut = Kcp::new(ConversationId::new(7), writer);
         sut.set_nodelay(true, 20, 0, true);
         sut.send(b"A").unwrap();
 
@@ -300,7 +300,7 @@ mod asynchronous {
     #[test]
     fn a_blocked_write_resumes_after_the_header_without_repeating_it() {
         let (writer, mut reader) = duplex(KCP_OVERHEAD);
-        let mut sut = Kcp::new(7, writer);
+        let mut sut = Kcp::new(ConversationId::new(7), writer);
         sut.set_nodelay(true, 20, 0, true);
         sut.send(b"ping").unwrap();
         let mut packet = vec![0; KCP_OVERHEAD];

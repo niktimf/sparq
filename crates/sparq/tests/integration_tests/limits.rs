@@ -1,6 +1,6 @@
 use assert2::{assert, check};
 use rstest::rstest;
-use sparq::{Error, Kcp, KCP_OVERHEAD};
+use sparq::{ConversationId, Error, Kcp, KCP_OVERHEAD};
 
 use crate::support::expect::one_packet;
 use crate::support::outbox::Outbox;
@@ -10,11 +10,11 @@ use crate::support::sessions::stream;
 // При MTU 256 в сегмент входит 232 байта данных (docs/kcp-comparison.md).
 const MSS: usize = 232;
 
-type Constructor = fn(u32, Outbox) -> Kcp<Outbox>;
+type Constructor = fn(ConversationId, Outbox) -> Kcp<Outbox>;
 
 fn sender(new: Constructor) -> (Kcp<Outbox>, Outbox) {
     let output = Outbox::default();
-    let mut sender = new(7, output.clone());
+    let mut sender = new(ConversationId::new(7), output.clone());
     sender.set_mtu(256).unwrap();
     sender.set_wndsize(1024, 1024);
     sender.set_nodelay(true, 20, 0, true);

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use assert2::{assert, check};
 use rstest::rstest;
-use sparq_core::{CongestionControl, FastResend, Latency, Session, Settings};
+use sparq_core::{CongestionControl, ConversationId, FastResend, Latency, Session, Settings};
 
 use crate::support::drain;
 
@@ -13,7 +13,7 @@ fn after(acks: u32) -> FastResend {
 
 #[test]
 fn a_new_session_reports_the_kcp_defaults() {
-    let sut = Session::new(1);
+    let sut = Session::new(ConversationId::new(1));
 
     let settings = sut.settings();
 
@@ -30,7 +30,7 @@ fn a_new_session_reports_the_kcp_defaults() {
 
 #[test]
 fn nodelay_arguments_map_to_the_named_settings() {
-    let mut sut = Session::new(1);
+    let mut sut = Session::new(ConversationId::new(1));
 
     sut.set_nodelay(true, 20, 2, true);
 
@@ -47,7 +47,7 @@ fn nodelay_arguments_map_to_the_named_settings() {
 
 #[test]
 fn a_negative_resend_keeps_the_threshold_and_a_negative_interval_is_the_shortest() {
-    let mut sut = Session::new(1);
+    let mut sut = Session::new(ConversationId::new(1));
     sut.set_fast_resend(3);
 
     sut.set_nodelay(false, -1, -1, false);
@@ -72,7 +72,7 @@ fn the_interval_is_clamped_to_whole_milliseconds_from_10_ms_to_5_s(
     #[case] requested: Duration,
     #[case] applied: Duration,
 ) {
-    let mut sut = Session::new(1);
+    let mut sut = Session::new(ConversationId::new(1));
     let settings = Settings {
         interval: requested,
         ..Settings::default()
@@ -85,7 +85,7 @@ fn the_interval_is_clamped_to_whole_milliseconds_from_10_ms_to_5_s(
 
 #[test]
 fn the_interval_from_settings_schedules_the_next_update() {
-    let mut sut = Session::new(1);
+    let mut sut = Session::new(ConversationId::new(1));
     let settings = Settings {
         interval: Duration::from_millis(40),
         ..Settings::default()
@@ -101,7 +101,7 @@ fn the_interval_from_settings_schedules_the_next_update() {
 #[test]
 fn the_default_session_preserves_message_boundaries_in_conversation_zero() {
     let mut sut = Session::default();
-    let mut peer = Session::new(0);
+    let mut peer = Session::new(ConversationId::new(0));
     sut.set_nodelay(true, 20, 0, true);
     sut.send(b"A").unwrap();
     sut.send(b"BC").unwrap();

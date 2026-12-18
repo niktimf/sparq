@@ -1,8 +1,13 @@
+use crate::ConversationId;
+
 /// KCP protocol errors
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Error {
-    #[error("conv inconsistent, expected {0}, found {1}")]
-    ConvInconsistent(u32, u32),
+    #[error("conv inconsistent, expected {expected}, found {found}")]
+    ConvInconsistent {
+        expected: ConversationId,
+        found: ConversationId,
+    },
     #[error("invalid mtu {0}")]
     InvalidMtu(usize),
     #[error("invalid segment size {0}")]

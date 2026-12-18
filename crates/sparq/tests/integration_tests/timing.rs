@@ -2,7 +2,7 @@ use assert2::{assert, check};
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_assert, prop_assert_eq, proptest};
 use rstest::rstest;
-use sparq::{Error, Kcp};
+use sparq::{ConversationId, Error, Kcp};
 
 use crate::support::expect::{expect_message, one_packet};
 use crate::support::outbox::Outbox;
@@ -74,7 +74,7 @@ fn one_expired_timer_skips_a_second_deadline_before_the_next_flush() {
 #[test]
 fn a_timeout_between_flushes_retransmits_only_at_the_next_flush() {
     let output = Outbox::default();
-    let mut sut = Kcp::new(7, output.clone());
+    let mut sut = Kcp::new(ConversationId::new(7), output.clone());
     sut.set_nodelay(false, 20, 0, true);
     sut.send(b"A").unwrap();
     let first = push_times(&mut sut, &output, (0..=220).step_by(20), 0, b"A");

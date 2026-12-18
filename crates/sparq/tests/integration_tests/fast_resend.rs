@@ -1,6 +1,6 @@
 use assert2::{assert, check};
 use rstest::rstest;
-use sparq::Kcp;
+use sparq::{ConversationId, Kcp};
 
 use crate::support::outbox::Outbox;
 use crate::support::segment::{numbers, Segment, PUSH};
@@ -52,7 +52,7 @@ fn a_large_fast_resend_threshold_keeps_the_send_window_full_without_exceeding_it
     #[case] threshold: i32,
 ) {
     let out = Outbox::default();
-    let mut sut = Kcp::new(7, out.clone());
+    let mut sut = Kcp::new(ConversationId::new(7), out.clone());
     sut.set_nodelay(true, 20, threshold, false);
     sut.set_wndsize(6, 1024);
     for msg in [b"A", b"B", b"C"] {
@@ -90,7 +90,7 @@ fn a_large_fast_resend_threshold_keeps_the_send_window_full_without_exceeding_it
 // Номера 0..=3 отправлены, быстрый повтор срабатывает после одного ACK.
 fn four_segments_sent_at_1000() -> (Kcp<Outbox>, Outbox) {
     let out = Outbox::default();
-    let mut sut = Kcp::new_stream(7, out.clone());
+    let mut sut = Kcp::new_stream(ConversationId::new(7), out.clone());
     sut.set_wndsize(1024, 1024);
     sut.set_nodelay(true, 20, 1, true);
     sut.set_mtu(256).unwrap();

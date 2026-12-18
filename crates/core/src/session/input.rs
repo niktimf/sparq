@@ -3,7 +3,7 @@ use std::time::Duration;
 use log::{debug, trace};
 use sparq_wire::{decode, get_conv, Command, Segment, KCP_OVERHEAD};
 
-use super::conversation::Conversation;
+use super::conversation::{Conversation, ConversationId};
 use crate::incoming::Receiver;
 use crate::outgoing::Outgoing;
 use crate::serial::{SequenceNumber, Timestamp};
@@ -69,7 +69,8 @@ impl<'d> Segments<'d> {
             return Ok(None);
         }
         // A new conversation takes effect even if decoding later fails.
-        conversation.check(get_conv(self.rest))?;
+        let id = ConversationId::from(get_conv(self.rest));
+        conversation.check(id)?;
         let (segment, rest) = decode(self.rest)
             .inspect_err(|err| debug!("input bufsize={} {err}", self.data.len()))?;
         self.rest = rest;

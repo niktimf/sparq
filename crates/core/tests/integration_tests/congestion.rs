@@ -1,7 +1,7 @@
 use assert2::assert;
 use rstest::rstest;
 use sparq_core::wire::KCP_OVERHEAD;
-use sparq_core::Session;
+use sparq_core::{ConversationId, Session};
 
 use crate::support::drain;
 
@@ -23,8 +23,8 @@ fn send_and_ack(sender: &mut Session, peer: &mut Session, messages: &[u8]) {
 #[case::first_square_over_u32(65_536)]
 #[case::above(65_537)]
 fn combined_acks_grow_the_window_beyond_two_segments_at_large_mss(#[case] mss: usize) {
-    let mut sut = Session::new(7);
-    let mut peer = Session::new(7);
+    let mut sut = Session::new(ConversationId::new(7));
+    let mut peer = Session::new(ConversationId::new(7));
     sut.set_mtu(mss + KCP_OVERHEAD).unwrap();
     assert!(drain(sut.update(0).unwrap()).is_empty());
     assert!(drain(peer.update(0).unwrap()).is_empty());

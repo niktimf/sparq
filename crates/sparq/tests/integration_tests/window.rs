@@ -1,6 +1,6 @@
 use assert2::{assert, check};
 use rstest::rstest;
-use sparq::Kcp;
+use sparq::{ConversationId, Kcp};
 
 use crate::support::expect::{expect_empty, expect_message};
 use crate::support::outbox::Outbox;
@@ -23,7 +23,7 @@ fn only_segments_in_or_behind_the_receive_window_get_an_ack(
     #[case] expected: &[u32],
 ) {
     let out = Outbox::default();
-    let mut sut = Kcp::new_stream(7, out.clone());
+    let mut sut = Kcp::new_stream(ConversationId::new(7), out.clone());
     sut.set_wndsize(1024, 1024);
     sut.set_nodelay(true, 20, 0, true);
 
@@ -35,7 +35,7 @@ fn only_segments_in_or_behind_the_receive_window_get_an_ack(
 
 #[test]
 fn closing_the_gap_releases_each_pending_byte_once_and_skips_old_data() {
-    let mut sut = Kcp::new_stream(7, Outbox::default());
+    let mut sut = Kcp::new_stream(ConversationId::new(7), Outbox::default());
     sut.set_wndsize(1024, 1024);
     sut.set_nodelay(true, 20, 0, true);
     sut.input(&Segment::push(u32::MAX, b"old").encode())
@@ -63,7 +63,7 @@ fn a_cumulative_ack_leaves_only_the_unconfirmed_suffix_for_retransmission(
     #[case] expected: &[u32],
 ) {
     let out = Outbox::default();
-    let mut sut = Kcp::new(7, out.clone());
+    let mut sut = Kcp::new(ConversationId::new(7), out.clone());
     sut.set_nodelay(true, 20, 0, true);
     for msg in [b"A", b"B", b"C"] {
         sut.send(msg).unwrap();
@@ -89,7 +89,7 @@ fn a_closed_window_is_probed_after_seven_seconds_across_clock_boundaries(
     #[values(HALF - 1000, u32::MAX - 999)] start: u32,
 ) {
     let out = Outbox::default();
-    let mut sut = Kcp::new_stream(7, out.clone());
+    let mut sut = Kcp::new_stream(ConversationId::new(7), out.clone());
     sut.set_wndsize(1024, 1024);
     sut.set_nodelay(true, 20, 0, true);
     sut.input(&Segment::window(0, 0).encode()).unwrap();

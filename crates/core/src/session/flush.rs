@@ -1,6 +1,7 @@
 use log::debug;
 use sparq_wire::{Command, Header, Segment};
 
+use super::conversation::ConversationId;
 use super::datagram::Placement;
 use super::state::Session;
 use crate::incoming::PendingAck;
@@ -13,7 +14,7 @@ use crate::{Error, KcpResult};
 /// command and echo.
 #[derive(Clone, Copy, Debug)]
 struct Control {
-    conv: u32,
+    conv: ConversationId,
     /// Free space in the receive window.
     window: u16,
     una: SequenceNumber,
@@ -24,7 +25,7 @@ impl Control {
     fn segment(self, cmd: Command, echo: Option<PendingAck>) -> Segment<'static> {
         let (sn, ts) = echo.map_or((0, 0), |ack| (ack.sn.get(), ack.ts.as_millis()));
         let header = Header {
-            conv: self.conv,
+            conv: self.conv.get(),
             cmd,
             frg: 0,
             wnd: self.window,
@@ -69,10 +70,10 @@ enum Resume {
 ///
 /// # Examples
 /// ```
-/// use sparq_core::Session;
+/// use sparq_core::{ConversationId, Session};
 ///
-/// let mut sender = Session::new(1);
-/// let mut peer = Session::new(1);
+/// let mut sender = Session::new(ConversationId::new(1));
+/// let mut peer = Session::new(ConversationId::new(1));
 /// sender.set_nodelay(true, 10, 0, true);
 /// sender.send(b"hello")?;
 ///

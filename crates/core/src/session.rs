@@ -6,5 +6,6 @@ mod flush;
 mod input;
 mod state;
 
+pub use conversation::ConversationId;
 pub use flush::Flush;
 pub use state::Session;

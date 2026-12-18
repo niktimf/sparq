@@ -2,13 +2,13 @@ use assert2::{assert, check};
 use rstest::rstest;
 use sparq_core::wire::decode;
 use sparq_core::wire::Command::{self, Ack, Push, Wask, Wins};
-use sparq_core::{Error, Session};
+use sparq_core::{ConversationId, Error, Session};
 
 use crate::support::{drain, packet};
 
 #[test]
 fn an_ack_requested_before_the_clock_starts_remains_pending() {
-    let mut sut = Session::new(7);
+    let mut sut = Session::new(ConversationId::new(7));
     sut.input(&packet(128, &[(Push, 1, 11)])).unwrap();
 
     assert!(let Err(Error::NeedUpdate) = sut.flush_ack());
@@ -26,7 +26,7 @@ fn only_overflowing_acks_trigger_a_write_before_the_deadline(
     #[case] immediate: Vec<Vec<u8>>,
     #[case] retained: &[(Command, u32, u32)],
 ) {
-    let mut sut = Session::new(7);
+    let mut sut = Session::new(ConversationId::new(7));
     sut.set_mtu(mtu).unwrap();
     sut.set_interval(20);
     assert!(drain(sut.update(0).unwrap()).is_empty());
@@ -47,7 +47,7 @@ fn only_overflowing_acks_trigger_a_write_before_the_deadline(
 
 #[test]
 fn cancelling_midway_through_acks_preserves_the_buffer_and_the_entire_list() {
-    let mut sut = Session::new(7);
+    let mut sut = Session::new(ConversationId::new(7));
     sut.set_mtu(50).unwrap();
     for sn in 1..=5 {
         sut.input(&packet(128, &[(Push, sn, 11)])).unwrap();
@@ -68,7 +68,7 @@ fn cancelling_midway_through_acks_preserves_the_buffer_and_the_entire_list() {
 
 #[test]
 fn both_window_probes_echo_the_last_ack_across_a_datagram_boundary() {
-    let mut sut = Session::new(7);
+    let mut sut = Session::new(ConversationId::new(7));
     sut.set_mtu(50).unwrap();
     sut.input(&packet(0, &[(Wins, 0, 0)])).unwrap();
     assert!(drain(sut.update(0).unwrap()).is_empty());
@@ -93,7 +93,7 @@ fn both_window_probes_echo_the_last_ack_across_a_datagram_boundary() {
 
 #[test]
 fn a_datagram_stays_available_until_the_writer_confirms_it() {
-    let mut sut = Session::new(7);
+    let mut sut = Session::new(ConversationId::new(7));
     sut.set_mtu(50).unwrap();
     sut.set_nodelay(true, 20, 0, true);
     sut.send(b"abcdefghijklmnopqrstuvwxyz!").unwrap();
@@ -113,7 +113,7 @@ fn a_datagram_stays_available_until_the_writer_confirms_it() {
 
 #[test]
 fn a_push_waiting_behind_unsent_acks_starts_its_timer_without_killing_the_link() {
-    let mut sut = Session::new(7);
+    let mut sut = Session::new(ConversationId::new(7));
     sut.set_mtu(50).unwrap();
     sut.set_nodelay(true, 20, 0, true);
     sut.set_maximum_resend_times(1);

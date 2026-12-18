@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use sparq_wire::KCP_OVERHEAD;
 
-use super::conversation::Conversation;
+use super::conversation::{Conversation, ConversationId};
 use super::datagram::{Datagram, Mtu};
 use super::flush::Flush;
 use super::input::{Input, Segments};
@@ -29,30 +29,30 @@ pub struct Session {
 
 impl Default for Session {
     fn default() -> Self {
-        Self::new(0)
+        Self::new(ConversationId::default())
     }
 }
 
 impl Session {
     /// Create a session that preserves message boundaries.
-    pub fn new(conv: u32) -> Self {
+    pub fn new(conv: ConversationId) -> Self {
         Self::with_mode(conv, Mode::Message)
     }
 
     /// Create a byte stream session that can combine consecutive writes.
-    pub fn new_stream(conv: u32) -> Self {
+    pub fn new_stream(conv: ConversationId) -> Self {
         Self::with_mode(conv, Mode::Stream)
     }
 
-    /// Set `conv` value
+    /// Replace the conversation ID.
     #[inline]
-    pub fn set_conv(&mut self, conv: u32) {
+    pub fn set_conv(&mut self, conv: ConversationId) {
         self.conversation.set_id(conv);
     }
 
-    /// Get `conv`
+    /// The conversation ID.
     #[inline]
-    pub fn conv(&self) -> u32 {
+    pub fn conv(&self) -> ConversationId {
         self.conversation.id()
     }
 
@@ -320,7 +320,7 @@ impl Session {
         now.checked_add(wait).unwrap_or(now)
     }
 
-    fn with_mode(conv: u32, mode: Mode) -> Self {
+    fn with_mode(conv: ConversationId, mode: Mode) -> Self {
         let first = SequenceNumber::default();
         Self {
             conversation: Conversation::new(conv),
@@ -350,7 +350,7 @@ mod tests {
     use crate::outgoing::Outgoing;
     use crate::serial::SequenceNumber;
     use crate::wire::get_sn;
-    use crate::{Flush, Session};
+    use crate::{ConversationId, Flush, Session};
 
     const FIRST: u32 = u32::MAX - 1;
 
@@ -376,14 +376,14 @@ mod tests {
         #[case] delivered: usize,
         #[case] expected: [u32; 3],
     ) {
-        let mut sut = Session::new_stream(7);
+        let mut sut = Session::new_stream(ConversationId::new(7));
         // Reaching the turn through the API would take 2^32 segments.
         // Replacing the sending half resets its settings, so they follow.
         let first = SequenceNumber::from(FIRST);
         sut.outgoing = Outgoing::new(first);
         sut.set_mtu(256).unwrap();
         sut.set_nodelay(true, 20, 0, true);
-        let mut peer = Session::new_stream(7);
+        let mut peer = Session::new_stream(ConversationId::new(7));
         peer.receiver = Receiver::new(first, peer.rcv_wnd());
         sut.send(&vec![0; 4 * sut.mss()]).unwrap();
         let packets = take_packets(sut.update(0).unwrap());

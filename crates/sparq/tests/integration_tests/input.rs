@@ -2,7 +2,7 @@ use assert2::{assert, check};
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_assert, proptest};
 use rstest::rstest;
-use sparq::{get_conv, get_sn, set_conv, Error, Kcp};
+use sparq::{get_conv, get_sn, set_conv, ConversationId, Error, Kcp};
 
 use crate::support::expect::{expect_empty, expect_message};
 use crate::support::outbox::Outbox;
@@ -32,7 +32,9 @@ fn a_foreign_conversation_is_rejected_without_disrupting_delivery() {
 
     let error = reject_then_receive(&foreign.encode());
 
-    assert!(let Error::ConvInconsistent(7, 8) = error);
+    assert!(let Error::ConvInconsistent { expected, found } = error);
+    check!(expected == ConversationId::new(7));
+    check!(found == ConversationId::new(8));
 }
 
 #[test]
@@ -106,7 +108,9 @@ fn malformed_foreign_segment() -> Vec<u8> {
 fn a_foreign_conversation_takes_precedence_over_bad_length_and_command() {
     let error = reject_then_receive(&malformed_foreign_segment());
 
-    assert!(let Error::ConvInconsistent(7, 8) = error);
+    assert!(let Error::ConvInconsistent { expected, found } = error);
+    check!(expected == ConversationId::new(7));
+    check!(found == ConversationId::new(8));
 }
 
 #[test]
@@ -127,7 +131,7 @@ fn a_new_conversation_is_adopted_before_length_and_command_checks() {
     let result = sut.input(&malformed_foreign_segment());
 
     check!(let Err(Error::InvalidSegmentDataSize(3, 2)) = result);
-    check!(sut.conv() == 8);
+    check!(sut.conv() == ConversationId::new(8));
     check!(!sut.waiting_conv());
 }
 
@@ -150,7 +154,7 @@ proptest! {
         start in number(),
         segments in vec(Segment::any_from_peer(), 1..=8),
     ) {
-        let mut sut = Kcp::new_stream(7, Outbox::default());
+        let mut sut = Kcp::new_stream(ConversationId::new(7), Outbox::default());
         sut.set_wndsize(1024, 1024);
         sut.set_nodelay(true, 20, 0, true);
         sut.send(&[0x33; 4000]).unwrap();
@@ -185,7 +189,7 @@ proptest! {
         start in number(),
         datagram in vec(any::<u8>(), 0..=256),
     ) {
-        let mut sut = Kcp::new(7, Outbox::default());
+        let mut sut = Kcp::new(ConversationId::new(7), Outbox::default());
         sut.set_nodelay(true, 20, 0, true);
         sut.update(start).unwrap();
 

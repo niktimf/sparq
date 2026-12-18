@@ -2,7 +2,7 @@ use std::fmt::{self, Debug};
 use std::io::{self, Write};
 use std::time::Instant;
 
-use sparq_core::{Flush, Session, Settings};
+use sparq_core::{ConversationId, Flush, Session, Settings};
 #[cfg(feature = "tokio")]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
@@ -44,14 +44,14 @@ impl<Output> Debug for Kcp<Output> {
 impl<Output> Kcp<Output> {
     /// Creates a message-mode session that writes datagrams to `output`.
     /// Both endpoints must use the same conversation ID (`conv`).
-    pub fn new(conv: u32, output: Output) -> Self {
+    pub fn new(conv: ConversationId, output: Output) -> Self {
         let session = Session::new(conv);
         Self { session, output }
     }
 
     /// Creates a stream-mode session that writes datagrams to `output`.
     /// Both endpoints must use the same conversation ID (`conv`).
-    pub fn new_stream(conv: u32, output: Output) -> Self {
+    pub fn new_stream(conv: ConversationId, output: Output) -> Self {
         let session = Session::new_stream(conv);
         Self { session, output }
     }
@@ -98,13 +98,13 @@ impl<Output> Kcp<Output> {
 
     /// Sets the conversation ID.
     #[inline]
-    pub fn set_conv(&mut self, conv: u32) {
+    pub fn set_conv(&mut self, conv: ConversationId) {
         self.session.set_conv(conv);
     }
 
     /// Returns the conversation ID.
     #[inline]
-    pub fn conv(&self) -> u32 {
+    pub fn conv(&self) -> ConversationId {
         self.session.conv()
     }
 
