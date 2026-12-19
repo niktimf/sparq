@@ -218,12 +218,6 @@ impl<Output> Kcp<Output> {
         self.session.set_fast_resend(fast_resend);
     }
 
-    /// Returns the KCP header size in bytes.
-    #[inline]
-    pub fn header_len() -> usize {
-        Session::header_len()
-    }
-
     /// Returns whether the session uses stream mode.
     #[inline]
     pub fn is_stream(&self) -> bool {

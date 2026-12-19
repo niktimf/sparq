@@ -21,7 +21,7 @@ pub enum Error {
     #[error("segment declares {declared} payload bytes, {available} remain")]
     TruncatedPayload { declared: usize, available: usize },
     #[error("{0}")]
-    IoError(
+    Io(
         #[from]
         #[source]
         io::Error,
@@ -95,7 +95,7 @@ where
 impl From<Error> for io::Error {
     fn from(err: Error) -> io::Error {
         let kind = match err {
-            Error::IoError(err) => return err,
+            Error::Io(err) => return err,
             Error::NoMessage | Error::IncompleteMessage => ErrorKind::WouldBlock,
             Error::ConversationMismatch { .. }
             | Error::MtuTooSmall { .. }

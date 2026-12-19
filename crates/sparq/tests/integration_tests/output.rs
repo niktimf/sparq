@@ -147,7 +147,7 @@ fn a_writer_full_after_the_header_reports_a_short_write() {
 
     let result = sut.update(0);
 
-    assert!(let Err(Error::IoError(error)) = result);
+    assert!(let Err(Error::Io(error)) = result);
     check!(error.kind() == ErrorKind::WriteZero);
     check!(header[4] == PUSH);
 }
@@ -186,7 +186,7 @@ fn three_full_segments_reach_the_peer_once_after_the_first_write_fails() {
     let message = payload(3 * alice.mss());
     alice.send(&message).unwrap();
 
-    assert!(let Err(Error::IoError(error)) = alice.update(0));
+    assert!(let Err(Error::Io(error)) = alice.update(0));
     assert!(error.kind() == ErrorKind::WouldBlock);
     assert!(packets.is_empty());
     alice.flush().unwrap();
@@ -330,7 +330,7 @@ mod asynchronous {
 
         let result = ready(sut.update(0));
 
-        assert!(let Err(Error::IoError(error)) = result);
+        assert!(let Err(Error::Io(error)) = result);
         assert!(error.kind() == ErrorKind::BrokenPipe);
     }
 

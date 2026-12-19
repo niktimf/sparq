@@ -2,7 +2,6 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use sparq_wire::KCP_OVERHEAD;
 
 use super::datagram::{Datagram, Mtu};
 use super::flush::Flush;
@@ -75,12 +74,6 @@ impl Session {
     #[inline]
     pub fn mss(&self) -> usize {
         self.datagram.mtu().mss()
-    }
-
-    /// Size of a segment header in bytes.
-    #[inline]
-    pub fn header_len() -> usize {
-        KCP_OVERHEAD
     }
 
     /// Whether the session is in stream mode.
