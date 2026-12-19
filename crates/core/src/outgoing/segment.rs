@@ -18,12 +18,12 @@ pub(crate) enum Transmission {
     FastResend { threshold: NonZeroU32 },
 }
 
-/// What the session writes into every PUSH of one flush.
+/// What the session writes into every segment of one flush.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stamp {
     pub(crate) conversation_id: ConversationId,
     pub(crate) now: Moment,
-    /// Header time of `now`.
+    /// Header time of `now`, written into each PUSH.
     pub(crate) timestamp: Timestamp,
     /// Receive window advertised in each header.
     pub(crate) window: u16,

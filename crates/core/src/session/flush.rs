@@ -5,39 +5,7 @@ use super::state::Session;
 use crate::incoming::PendingAck;
 use crate::outgoing::{SendBatch, Stamp};
 use crate::time::Tick;
-use crate::{ConversationId, Error, KcpResult, SequenceNumber};
-
-/// What every ACK and window probe of one flush carries besides its
-/// command and echo.
-#[derive(Clone, Copy, Debug)]
-struct Control {
-    conversation_id: ConversationId,
-    /// Free space in the receive window.
-    window: u16,
-    next_expected: SequenceNumber,
-}
-
-impl Control {
-    /// A segment that echoes the number and time of `echo`, or zeros.
-    fn segment(self, command: Command, echo: Option<PendingAck>) -> Segment<'static> {
-        let (sequence_number, timestamp) = echo
-            .map(|ack| (ack.sequence_number, ack.timestamp))
-            .unwrap_or_default();
-        let header = Header {
-            conversation_id: self.conversation_id,
-            command,
-            fragments_remaining: 0,
-            receive_window: self.window,
-            timestamp,
-            sequence_number,
-            next_expected_sequence_number: self.next_expected,
-        };
-        Segment {
-            header,
-            payload: &[],
-        }
-    }
-}
+use crate::{Error, KcpResult};
 
 #[derive(Debug)]
 enum Scope {
@@ -54,7 +22,7 @@ enum Resume {
     },
     Probe {
         index: usize,
-        control: Control,
+        stamp: Stamp,
         echo: Option<PendingAck>,
     },
     Push(SendBatch),
@@ -138,11 +106,7 @@ impl<'a> Flush<'a> {
         session.datagram.clear();
         self.resume = match resume {
             Resume::Ack { index, scope } => Self::fill_acks(session, index, scope)?,
-            Resume::Probe {
-                index,
-                control,
-                echo,
-            } => Self::fill_probes(session, index, control, echo)?,
+            Resume::Probe { index, stamp, echo } => Self::fill_probes(session, index, stamp, echo)?,
             Resume::Push(batch) => Self::fill_data(session, batch)?,
             Resume::Finish(batch) => {
                 let mss = session.datagram.mtu().mss();
@@ -159,22 +123,47 @@ impl<'a> Flush<'a> {
         Ok(Self { session, resume })
     }
 
-    fn control(session: &Session) -> KcpResult<Control> {
+    /// The session cannot change while a flush borrows it, so one stamp
+    /// serves every datagram of the flush.
+    fn stamp(session: &Session) -> KcpResult<Stamp> {
         if !session.clock.is_started() {
             return Err(Error::NeedUpdate);
         }
         let window = session.receiver.unused_window();
-        Ok(Control {
+        Ok(Stamp {
             conversation_id: session.conversation_id(),
+            now: session.clock.now(),
+            timestamp: session.clock.timestamp(),
             window,
             next_expected: session.receiver.next(),
         })
     }
 
+    /// An ACK or a window probe. It echoes the number and time of `echo`,
+    /// or zeros, in place of the time of the flush.
+    fn control(stamp: &Stamp, command: Command, echo: Option<PendingAck>) -> Segment<'static> {
+        let (sequence_number, timestamp) = echo
+            .map(|ack| (ack.sequence_number, ack.timestamp))
+            .unwrap_or_default();
+        let header = Header {
+            conversation_id: stamp.conversation_id,
+            command,
+            fragments_remaining: 0,
+            receive_window: stamp.window,
+            timestamp,
+            sequence_number,
+            next_expected_sequence_number: stamp.next_expected,
+        };
+        Segment {
+            header,
+            payload: &[],
+        }
+    }
+
     fn fill_acks(session: &mut Session, start: usize, scope: Scope) -> KcpResult<Option<Resume>> {
-        let control = Self::control(session)?;
+        let stamp = Self::stamp(session)?;
         for (index, &ack) in session.receiver.acks().iter().enumerate().skip(start) {
-            let segment = control.segment(Command::Ack, Some(ack));
+            let segment = Self::control(&stamp, Command::Ack, Some(ack));
             if session.datagram.push(&segment)? == Placement::NextDatagram {
                 return Ok(Some(Resume::Ack { index, scope }));
             }
@@ -186,34 +175,23 @@ impl<'a> Flush<'a> {
         if matches!(scope, Scope::AcksOnly) {
             return Ok(None);
         }
-        session.outgoing.schedule_probe(session.clock.now());
-        Self::fill_probes(session, 0, control, echo)
+        session.outgoing.schedule_probe(stamp.now);
+        Self::fill_probes(session, 0, stamp, echo)
     }
 
     fn fill_probes(
         session: &mut Session,
         start: usize,
-        control: Control,
+        stamp: Stamp,
         echo: Option<PendingAck>,
     ) -> KcpResult<Option<Resume>> {
         for (index, command) in session.outgoing.probes().enumerate().skip(start) {
-            let segment = control.segment(command, echo);
+            let segment = Self::control(&stamp, command, echo);
             if session.datagram.push(&segment)? == Placement::NextDatagram {
-                return Ok(Some(Resume::Probe {
-                    index,
-                    control,
-                    echo,
-                }));
+                return Ok(Some(Resume::Probe { index, stamp, echo }));
             }
         }
         session.outgoing.probes_sent();
-        let stamp = Stamp {
-            conversation_id: control.conversation_id,
-            now: session.clock.now(),
-            timestamp: session.clock.timestamp(),
-            window: control.window,
-            next_expected: control.next_expected,
-        };
         let batch = session.outgoing.begin_send(stamp);
         Self::fill_data(session, batch)
     }
