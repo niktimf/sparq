@@ -3,6 +3,7 @@
 
 mod batch;
 mod congestion;
+mod flight;
 mod fragment;
 mod probe;
 mod rtt;

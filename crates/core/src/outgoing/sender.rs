@@ -5,6 +5,7 @@ use std::mem;
 use bytes::{Buf, BytesMut};
 use tracing::trace;
 
+use super::flight::Flight;
 use super::fragment::Fragment;
 use super::segment::OutgoingSegment;
 use crate::incoming::Receiver;
@@ -29,41 +30,12 @@ impl InFlightIndex {
     }
 }
 
-/// Place of one number in the flight.
-enum Slot {
-    /// A segment without an ACK.
-    Waiting(OutgoingSegment),
-    /// The ACK came before the ACK of an earlier segment. The place stays
-    /// until then, so an ACK finds its segment by the distance from the
-    /// oldest one.
-    Acknowledged,
-}
-
-impl Slot {
-    fn waiting(&self) -> Option<&OutgoingSegment> {
-        match self {
-            Self::Waiting(segment) => Some(segment),
-            Self::Acknowledged => None,
-        }
-    }
-
-    fn waiting_mut(&mut self) -> Option<&mut OutgoingSegment> {
-        match self {
-            Self::Waiting(segment) => Some(segment),
-            Self::Acknowledged => None,
-        }
-    }
-}
-
 /// Queues outgoing data and tracks segments until the peer acknowledges
 /// them.
 pub(crate) struct Sender {
     queue: VecDeque<Fragment>,
-    /// One slot for each number from the oldest unacknowledged one up to
-    /// `next`, in order. The first slot always holds a segment.
-    in_flight: VecDeque<Slot>,
-    /// Slots of `in_flight` that hold a segment.
-    outstanding: usize,
+    /// The numbers from the oldest unacknowledged one up to `next`.
+    flight: Flight,
     /// Number for the next segment taken from `queue`.
     next: SequenceNumber,
 }
@@ -72,8 +44,8 @@ impl fmt::Debug for Sender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sender")
             .field("queue.len", &self.queue.len())
-            .field("in_flight.len", &self.in_flight.len())
-            .field("outstanding", &self.outstanding)
+            .field("flight.len", &self.flight.len())
+            .field("flight.waiting", &self.flight.waiting())
             .field("next", &self.next)
             .finish()
     }
@@ -86,22 +58,19 @@ impl Sender {
     pub(crate) fn new(next: SequenceNumber) -> Self {
         Self {
             queue: VecDeque::new(),
-            in_flight: VecDeque::new(),
-            outstanding: 0,
+            flight: Flight::new(),
             next,
         }
     }
 
     /// Queued and unacknowledged segments.
     pub(crate) fn waiting(&self) -> usize {
-        self.queue.len() + self.outstanding
+        self.queue.len() + self.flight.waiting()
     }
 
     /// The oldest number the peer has not acknowledged cumulatively.
     pub(crate) fn unacknowledged(&self) -> SequenceNumber {
-        self.in_flight
-            .front()
-            .and_then(Slot::waiting)
+        self.get(InFlightIndex::FIRST)
             .map_or(self.next, OutgoingSegment::sequence_number)
     }
 
@@ -112,15 +81,15 @@ impl Sender {
         // `admit` numbers segments only up to a u16 window past the oldest
         // unacknowledged one, and that one never moves back, so the size
         // fits in u16.
-        u16::try_from(self.in_flight.len()).unwrap_or(u16::MAX)
+        u16::try_from(self.flight.len()).unwrap_or(u16::MAX)
     }
 
     pub(crate) fn get(&self, index: InFlightIndex) -> Option<&OutgoingSegment> {
-        self.in_flight.get(index.0).and_then(Slot::waiting)
+        self.flight.get(index.0)
     }
 
     pub(crate) fn get_mut(&mut self, index: InFlightIndex) -> Option<&mut OutgoingSegment> {
-        self.in_flight.get_mut(index.0).and_then(Slot::waiting_mut)
+        self.flight.get_mut(index.0)
     }
 
     /// The packet of the segment at `index`, empty if none waits there.
@@ -128,16 +97,16 @@ impl Sender {
         self.get(index).map_or(&[], OutgoingSegment::packet)
     }
 
-    /// Segments in flight from `start` on, with their positions.
-    pub(crate) fn segments_from(
+    /// The first result `visit` gives for a segment in flight from `start`
+    /// on. `visit` gets each segment with its position.
+    pub(crate) fn find_map_from<R>(
         &mut self,
         start: InFlightIndex,
-    ) -> impl Iterator<Item = (InFlightIndex, &mut OutgoingSegment)> {
-        self.in_flight
-            .iter_mut()
-            .enumerate()
-            .skip(start.0)
-            .filter_map(|(index, slot)| Some((InFlightIndex(index), slot.waiting_mut()?)))
+        mut visit: impl FnMut(InFlightIndex, &mut OutgoingSegment) -> Option<R>,
+    ) -> Option<R> {
+        let range = start.0..self.flight.len();
+        self.flight
+            .find_map(range, |index, segment| visit(InFlightIndex(index), segment))
     }
 
     /// Split `data` into segments of at most `mss` bytes and return the
@@ -177,8 +146,7 @@ impl Sender {
                 return;
             };
             let segment = OutgoingSegment::new(self.next, queued);
-            self.in_flight.push_back(Slot::Waiting(segment));
-            self.outstanding += 1;
+            self.flight.push(segment);
             self.next = self.next.next();
         }
     }
@@ -189,24 +157,14 @@ impl Sender {
             return;
         }
         // A number past the last one in flight acknowledges them all.
-        let all = self.in_flight.len();
+        let all = self.flight.len();
         let received = self.position(next_expected).unwrap_or(all);
-        for _ in 0..received {
-            if let Some(Slot::Waiting(_)) = self.in_flight.pop_front() {
-                self.outstanding -= 1;
-            }
-        }
-        self.trim();
+        self.flight.drop_first(received);
     }
 
     pub(crate) fn acknowledge(&mut self, sequence_number: SequenceNumber) {
-        let Some(index) = self.position(sequence_number) else {
-            return;
-        };
-        if let Some(slot @ Slot::Waiting(_)) = self.in_flight.get_mut(index) {
-            *slot = Slot::Acknowledged;
-            self.outstanding -= 1;
-            self.trim();
+        if let Some(index) = self.position(sequence_number) {
+            self.flight.acknowledge(index);
         }
     }
 
@@ -216,15 +174,8 @@ impl Sender {
         sequence_number: SequenceNumber,
         timestamp: Timestamp,
     ) {
-        let Some(earlier) = self.position(sequence_number) else {
-            return;
-        };
-        let waiting = self
-            .in_flight
-            .range_mut(..earlier)
-            .filter_map(Slot::waiting_mut);
-        for segment in waiting {
-            segment.count_fast_ack(timestamp);
+        if let Some(earlier) = self.position(sequence_number) {
+            self.flight.count_fast_acks(earlier, timestamp);
         }
     }
 
@@ -303,16 +254,7 @@ impl Sender {
         let distance = sequence_number.distance_from(self.unacknowledged());
         usize::try_from(distance)
             .ok()
-            .filter(|&index| index < self.in_flight.len())
-    }
-
-    /// Drop the slots acknowledged ahead of the oldest waiting segment.
-    fn trim(&mut self) {
-        let acknowledged = |slot: &mut Slot| matches!(slot, Slot::Acknowledged);
-        // Most ACKs leave no such slot: then skip the look at the front.
-        while self.outstanding < self.in_flight.len()
-            && self.in_flight.pop_front_if(acknowledged).is_some()
-        {}
+            .filter(|&index| index < self.flight.len())
     }
 }
 
@@ -325,7 +267,7 @@ mod tests {
     use proptest::prelude::{prop_assert_eq, prop_oneof, proptest, Just, Strategy};
     use rstest::rstest;
 
-    use super::{InFlightIndex, Sender};
+    use super::{InFlightIndex, OutgoingSegment, Sender};
     use crate::settings::Mode;
     use crate::SequenceNumber;
 
@@ -451,16 +393,28 @@ mod tests {
                     }
                 }
 
-                let numbers: Vec<_> = sut
-                    .segments_from(InFlightIndex::FIRST)
-                    .map(|(_, segment)| segment.sequence_number())
-                    .collect();
-                let expected: Vec<_> = model
-                    .in_flight
-                    .iter()
-                    .map(|&number| first.advance(number))
-                    .collect();
-                prop_assert_eq!(numbers, expected);
+                let oldest = model.unacknowledged();
+                let mut start = InFlightIndex::FIRST;
+                for skipped in 0..=model.flight_size() {
+                    let mut found = Vec::new();
+                    sut.find_map_from(start, |index, segment| {
+                        found.push((index, segment.sequence_number()));
+                        None::<()>
+                    });
+                    let expected: Vec<_> = model
+                        .in_flight
+                        .iter()
+                        .filter(|&&number| number - oldest >= skipped)
+                        .map(|&number| first.advance(number))
+                        .collect();
+                    let numbers: Vec<_> = found.iter().map(|&(_, number)| number).collect();
+                    prop_assert_eq!(numbers, expected);
+                    for (index, number) in found {
+                        let at_index = sut.get(index).map(OutgoingSegment::sequence_number);
+                        prop_assert_eq!(at_index, Some(number));
+                    }
+                    start = start.next();
+                }
                 let waiting = usize::from(model.queued) + model.in_flight.len();
                 prop_assert_eq!(sut.waiting(), waiting);
                 prop_assert_eq!(sut.unacknowledged(), first.advance(model.unacknowledged()));
