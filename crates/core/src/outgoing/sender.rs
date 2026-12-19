@@ -52,7 +52,7 @@ impl Sender {
     pub(crate) fn unacknowledged(&self) -> SequenceNumber {
         self.in_flight
             .front()
-            .map_or(self.next, OutgoingSegment::sn)
+            .map_or(self.next, OutgoingSegment::sequence_number)
     }
 
     /// Numbers from [`Self::unacknowledged`] up to the next one, as
@@ -125,36 +125,40 @@ impl Sender {
             .queue
             .drain(..usize::from(count))
             .zip(numbers)
-            .map(|(queued, sn)| OutgoingSegment::new(sn, queued));
+            .map(|(queued, sequence_number)| OutgoingSegment::new(sequence_number, queued));
         self.in_flight.extend(admitted);
         self.next = first.advance(count);
     }
 
-    /// Drop segments before `una`, which the peer has received.
-    pub(crate) fn acknowledge_through(&mut self, una: SequenceNumber) {
-        let received = self.count_before(una);
+    /// Drop segments before `next_expected`, which the peer has received.
+    pub(crate) fn acknowledge_through(&mut self, next_expected: SequenceNumber) {
+        let received = self.count_before(next_expected);
         self.in_flight.drain(..received);
     }
 
-    pub(crate) fn acknowledge(&mut self, sn: SequenceNumber) {
-        let index = self.count_before(sn);
+    pub(crate) fn acknowledge(&mut self, sequence_number: SequenceNumber) {
+        let index = self.count_before(sequence_number);
         if self
             .in_flight
             .get(index)
-            .is_some_and(|segment| segment.sn() == sn)
+            .is_some_and(|segment| segment.sequence_number() == sequence_number)
         {
             self.in_flight.remove(index);
         }
     }
 
     /// Count the newest ACK of a datagram against every earlier segment.
-    pub(crate) fn count_fast_acks(&mut self, sn: SequenceNumber, ts: Timestamp) {
-        if !self.is_in_flight(sn) {
+    pub(crate) fn count_fast_acks(
+        &mut self,
+        sequence_number: SequenceNumber,
+        timestamp: Timestamp,
+    ) {
+        if !self.is_in_flight(sequence_number) {
             return;
         }
-        let earlier = self.count_before(sn);
+        let earlier = self.count_before(sequence_number);
         for segment in self.in_flight.range_mut(..earlier) {
-            segment.count_fast_ack(ts);
+            segment.count_fast_ack(timestamp);
         }
     }
 
@@ -227,16 +231,17 @@ impl Sender {
         head.len()
     }
 
-    /// Whether `sn` is numbered and not acknowledged cumulatively.
-    fn is_in_flight(&self, sn: SequenceNumber) -> bool {
-        !sn.is_before(self.unacknowledged()) && sn.is_before(self.next)
+    /// Whether `sequence_number` is numbered and not acknowledged
+    /// cumulatively.
+    fn is_in_flight(&self, sequence_number: SequenceNumber) -> bool {
+        !sequence_number.is_before(self.unacknowledged()) && sequence_number.is_before(self.next)
     }
 
-    /// Number of leading segments numbered before `sn`.
-    fn count_before(&self, sn: SequenceNumber) -> usize {
+    /// Number of leading segments numbered before `sequence_number`.
+    fn count_before(&self, sequence_number: SequenceNumber) -> usize {
         self.in_flight
             .iter()
-            .take_while(|segment| sn.is_after(segment.sn()))
+            .take_while(|segment| sequence_number.is_after(segment.sequence_number()))
             .count()
     }
 }

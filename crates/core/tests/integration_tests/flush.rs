@@ -74,10 +74,11 @@ fn increasing_the_mtu_keeps_a_buffered_ack_and_fits_the_next_message() {
 }
 
 #[test]
-fn a_full_receive_queue_acks_the_next_segment_but_una_waits_for_a_read() {
+fn a_full_receive_queue_acks_the_next_segment_but_next_expected_waits_for_a_read() {
     let mut sut = Session::new(ConversationId::new(7));
-    for sn in 0..128 {
-        sut.input(&packet(128, &[(Push, sn, 0)])).unwrap();
+    for sequence_number in 0..128 {
+        sut.input(&packet(128, &[(Push, sequence_number, 0)]))
+            .unwrap();
     }
     drop(drain(sut.update(0).unwrap()));
 
@@ -107,8 +108,9 @@ fn a_full_receive_queue_acks_the_next_segment_but_una_waits_for_a_read() {
 #[test]
 fn a_larger_receive_window_takes_the_waiting_segment_at_once() {
     let mut sut = Session::new(ConversationId::new(7));
-    for sn in 0..=128 {
-        sut.input(&packet(128, &[(Push, sn, 0)])).unwrap();
+    for sequence_number in 0..=128 {
+        sut.input(&packet(128, &[(Push, sequence_number, 0)]))
+            .unwrap();
     }
     drop(drain(sut.update(0).unwrap()));
 
@@ -129,8 +131,9 @@ fn a_larger_receive_window_takes_the_waiting_segment_at_once() {
 fn cancelling_midway_through_acks_preserves_the_buffer_and_the_entire_list() {
     let mut sut = Session::new(ConversationId::new(7));
     sut.set_mtu(50).unwrap();
-    for sn in 1..=5 {
-        sut.input(&packet(128, &[(Push, sn, 11)])).unwrap();
+    for sequence_number in 1..=5 {
+        sut.input(&packet(128, &[(Push, sequence_number, 11)]))
+            .unwrap();
     }
     let first = packet(128, &[(Ack, 1, 11), (Ack, 2, 11)]);
     let second = packet(128, &[(Ack, 3, 11), (Ack, 4, 11)]);

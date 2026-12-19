@@ -138,35 +138,39 @@ impl Outgoing {
     }
 
     /// Apply the window and the cumulative ACK of a received header.
-    pub(crate) fn on_segment(&mut self, window: u16, una: SequenceNumber) {
+    pub(crate) fn on_segment(&mut self, window: u16, next_expected: SequenceNumber) {
         self.remote_window = window;
-        self.sender.acknowledge_through(una);
+        self.sender.acknowledge_through(next_expected);
     }
 
-    /// Drop the acknowledged segment and fold the round trip since `ts`
-    /// into the retransmission timeout.
+    /// Drop the acknowledged segment and fold the round trip since
+    /// `timestamp` into the retransmission timeout.
     pub(crate) fn acknowledge(
         &mut self,
-        sn: SequenceNumber,
-        ts: Timestamp,
+        sequence_number: SequenceNumber,
+        timestamp: Timestamp,
         now: Timestamp,
         interval: Duration,
     ) {
-        if let Some(rtt) = now.elapsed_since(ts) {
+        if let Some(rtt) = now.elapsed_since(timestamp) {
             self.rtt.observe(rtt, interval);
         }
-        self.sender.acknowledge(sn);
+        self.sender.acknowledge(sequence_number);
         trace!(
-            sn = sn.get(),
-            rtt_ms = now.delta_since(ts),
+            sequence_number = sequence_number.get(),
+            rtt_ms = now.delta_since(timestamp),
             timeout = ?self.rtt.timeout(),
             "ack received"
         );
     }
 
     /// Count the newest ACK of a datagram against every earlier segment.
-    pub(crate) fn count_fast_acks(&mut self, sn: SequenceNumber, ts: Timestamp) {
-        self.sender.count_fast_acks(sn, ts);
+    pub(crate) fn count_fast_acks(
+        &mut self,
+        sequence_number: SequenceNumber,
+        timestamp: Timestamp,
+    ) {
+        self.sender.count_fast_acks(sequence_number, timestamp);
     }
 
     /// Grow the congestion window after the peer acknowledged new data.

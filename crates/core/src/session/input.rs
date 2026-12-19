@@ -12,16 +12,16 @@ use crate::{ConversationId, Error, KcpResult, SequenceNumber, Timestamp};
 /// The ACK of a datagram that drives fast resends of earlier segments.
 #[derive(Clone, Copy, Debug)]
 struct LatestAck {
-    sn: SequenceNumber,
-    ts: Timestamp,
+    sequence_number: SequenceNumber,
+    timestamp: Timestamp,
 }
 
 impl LatestAck {
     // In conserve mode a higher number moves the mark only with a newer
     // send time.
     fn update(self, ack: Self) -> Self {
-        let newer = !FastResend::CONSERVE || ack.ts.is_after(self.ts);
-        if ack.sn.is_after(self.sn) && newer {
+        let newer = !FastResend::CONSERVE || ack.timestamp.is_after(self.timestamp);
+        if ack.sequence_number.is_after(self.sequence_number) && newer {
             ack
         } else {
             self
@@ -110,16 +110,24 @@ impl<'s> Input<'s> {
         self.outgoing
             .on_segment(header.receive_window, header.next_expected_sequence_number);
 
-        let sn = header.sequence_number;
-        let ts = header.timestamp;
+        let sequence_number = header.sequence_number;
+        let timestamp = header.timestamp;
         match header.command {
             Command::Ack => {
-                self.outgoing.acknowledge(sn, ts, self.now, self.interval);
-                let ack = LatestAck { sn, ts };
+                self.outgoing
+                    .acknowledge(sequence_number, timestamp, self.now, self.interval);
+                let ack = LatestAck {
+                    sequence_number,
+                    timestamp,
+                };
                 self.latest = Some(self.latest.map_or(ack, |known| known.update(ack)));
             }
             Command::Push => {
-                trace!(sn = sn.get(), ts = ts.as_millis(), "push received");
+                trace!(
+                    sequence_number = sequence_number.get(),
+                    timestamp = timestamp.as_millis(),
+                    "push received"
+                );
                 self.receiver.accept(segment);
             }
             Command::Wask => {
@@ -134,7 +142,8 @@ impl<'s> Input<'s> {
     /// of the datagram is applied.
     pub(super) fn finish(self, mss: usize) {
         if let Some(latest) = self.latest {
-            self.outgoing.count_fast_acks(latest.sn, latest.ts);
+            self.outgoing
+                .count_fast_acks(latest.sequence_number, latest.timestamp);
         }
         if self.outgoing.unacknowledged().is_after(self.acknowledged) {
             self.outgoing.grow_window(mss);

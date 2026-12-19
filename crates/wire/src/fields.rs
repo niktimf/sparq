@@ -17,9 +17,9 @@ pub fn get_conv(mut buf: &[u8]) -> ConversationId {
 ///
 /// # Panics
 /// Panics if `buf` is shorter than [`KCP_OVERHEAD`].
-pub fn set_conv(mut buf: &mut [u8], conv: ConversationId) {
+pub fn set_conv(mut buf: &mut [u8], conversation_id: ConversationId) {
     assert!(buf.len() >= KCP_OVERHEAD);
-    buf.put_u32_le(conv.get());
+    buf.put_u32_le(conversation_id.get());
 }
 
 /// Read the sequence number without validating the command or payload.

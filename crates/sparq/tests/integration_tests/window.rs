@@ -20,7 +20,7 @@ const HALF: u32 = 1 << 31;
 #[case::farthest_behind(HALF + WINDOW, &[HALF + WINDOW])]
 #[case::previous(u32::MAX, &[u32::MAX])]
 fn only_segments_in_or_behind_the_receive_window_get_an_ack(
-    #[case] sn: u32,
+    #[case] sequence_number: u32,
     #[case] expected: &[u32],
 ) {
     let out = Outbox::default();
@@ -28,7 +28,8 @@ fn only_segments_in_or_behind_the_receive_window_get_an_ack(
     widen_windows(&mut sut);
     sut.set_settings(low_latency());
 
-    sut.input(&Segment::push(sn, b"A").encode()).unwrap();
+    sut.input(&Segment::push(sequence_number, b"A").encode())
+        .unwrap();
     sut.update(0).unwrap();
 
     assert!(numbers(&out, ACK) == expected);
@@ -60,7 +61,7 @@ fn closing_the_gap_releases_each_pending_byte_once_and_skips_old_data() {
 #[case::half_turn(HALF, &[0, 1, 2])]
 #[case::previous(u32::MAX, &[0, 1, 2])]
 fn a_cumulative_ack_leaves_only_the_unconfirmed_suffix_for_retransmission(
-    #[case] una: u32,
+    #[case] next_expected: u32,
     #[case] expected: &[u32],
 ) {
     let out = Outbox::default();
@@ -72,7 +73,8 @@ fn a_cumulative_ack_leaves_only_the_unconfirmed_suffix_for_retransmission(
     sut.update(0).unwrap();
     assert!(numbers(&out, PUSH) == [0, 1, 2]);
 
-    sut.input(&Segment::window(1024, una).encode()).unwrap();
+    sut.input(&Segment::window(1024, next_expected).encode())
+        .unwrap();
 
     check!(sut.pending_segments() == expected.len());
     sut.update(200).unwrap();

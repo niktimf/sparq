@@ -21,13 +21,13 @@ pub(crate) enum Transmission {
 /// What the session writes into every PUSH of one flush.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stamp {
-    pub(crate) conv: ConversationId,
+    pub(crate) conversation_id: ConversationId,
     pub(crate) now: Moment,
     /// Header time of `now`.
-    pub(crate) ts: Timestamp,
+    pub(crate) timestamp: Timestamp,
     /// Receive window advertised in each header.
     pub(crate) window: u16,
-    pub(crate) una: SequenceNumber,
+    pub(crate) next_expected: SequenceNumber,
 }
 
 /// Values shared by every segment prepared in one flush.
@@ -66,7 +66,7 @@ pub(crate) struct OutgoingSegment {
 impl fmt::Debug for OutgoingSegment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OutgoingSegment")
-            .field("sn", &self.fragment.sn)
+            .field("sequence_number", &self.fragment.sequence_number)
             .field("remaining", &self.fragment.remaining)
             .field("data.len", &self.fragment.payload().len())
             .field("state", &self.state)
@@ -78,16 +78,16 @@ impl OutgoingSegment {
     // ikcp.c IKCP_FASTACK_LIMIT: later transmissions wait for the timeout.
     const FAST_RESEND_LIMIT: u32 = 5;
 
-    pub(super) fn new(sn: SequenceNumber, queued: Fragment) -> Self {
-        let fragment = queued.number(sn);
+    pub(super) fn new(sequence_number: SequenceNumber, queued: Fragment) -> Self {
+        let fragment = queued.number(sequence_number);
         Self {
             fragment,
             state: State::New,
         }
     }
 
-    pub(crate) fn sn(&self) -> SequenceNumber {
-        self.fragment.sn
+    pub(crate) fn sequence_number(&self) -> SequenceNumber {
+        self.fragment.sequence_number
     }
 
     pub(crate) fn attempts(&self) -> u32 {
@@ -109,13 +109,13 @@ impl OutgoingSegment {
     /// [`Self::prepare`] in that flush.
     fn header(&self, stamp: &Stamp) -> Header {
         Header {
-            conversation_id: stamp.conv,
+            conversation_id: stamp.conversation_id,
             command: Command::Push,
             fragments_remaining: self.fragment.remaining,
             receive_window: stamp.window,
-            timestamp: stamp.ts,
-            sequence_number: self.fragment.sn,
-            next_expected_sequence_number: stamp.una,
+            timestamp: stamp.timestamp,
+            sequence_number: self.fragment.sequence_number,
+            next_expected_sequence_number: stamp.next_expected,
         }
     }
 
@@ -149,7 +149,7 @@ impl OutgoingSegment {
         let (transmission, timer) = match self.state {
             State::New => {
                 let timer = Timer {
-                    sent_at: round.stamp.ts,
+                    sent_at: round.stamp.timestamp,
                     deadline: round.first_deadline,
                     timeout: round.timeout,
                     attempts: 1,
@@ -166,7 +166,7 @@ impl OutgoingSegment {
                 let deadline = round.stamp.now.after(timeout);
                 let attempts = timer.attempts.saturating_add(1);
                 let timer = Timer {
-                    sent_at: round.stamp.ts,
+                    sent_at: round.stamp.timestamp,
                     deadline,
                     timeout,
                     attempts,
@@ -184,7 +184,7 @@ impl OutgoingSegment {
                 let deadline = round.stamp.now.after(timer.timeout);
                 let attempts = timer.attempts.saturating_add(1);
                 let timer = Timer {
-                    sent_at: round.stamp.ts,
+                    sent_at: round.stamp.timestamp,
                     deadline,
                     attempts,
                     fast_acks: 0,

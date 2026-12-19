@@ -26,14 +26,14 @@ pub(crate) fn push_times(
     sender: &mut Kcp<Outbox>,
     output: &Outbox,
     moments_ms: impl IntoIterator<Item = u32>,
-    sn: u32,
+    sequence_number: u32,
     data: &[u8],
 ) -> Vec<u32> {
     moments_ms
         .into_iter()
         .filter(|&now_ms| {
             sender.update(now_ms).unwrap();
-            pushed(output, sn, data, format_args!("{now_ms} ms"))
+            pushed(output, sequence_number, data, format_args!("{now_ms} ms"))
         })
         .collect()
 }
@@ -45,20 +45,20 @@ pub(crate) fn push_offsets(
     output: &Outbox,
     start: Instant,
     offsets: impl IntoIterator<Item = Duration>,
-    sn: u32,
+    sequence_number: u32,
     data: &[u8],
 ) -> Vec<Duration> {
     offsets
         .into_iter()
         .filter(|&offset| {
             sender.update_at(start + offset).unwrap();
-            pushed(output, sn, data, format_args!("{offset:?}"))
+            pushed(output, sequence_number, data, format_args!("{offset:?}"))
         })
         .collect()
 }
 
 #[track_caller]
-fn pushed(output: &Outbox, sn: u32, data: &[u8], at: fmt::Arguments<'_>) -> bool {
+fn pushed(output: &Outbox, sequence_number: u32, data: &[u8], at: fmt::Arguments<'_>) -> bool {
     let packets = output.take();
     if packets.is_empty() {
         return false;
@@ -67,7 +67,7 @@ fn pushed(output: &Outbox, sn: u32, data: &[u8], at: fmt::Arguments<'_>) -> bool
     // Команда идёт после четырёх байтов номера разговора.
     assert!(packet[4] == PUSH, "{at}: Alice -> Bob expected PUSH");
     assert!(
-        get_sn(packet).get() == sn,
+        get_sn(packet).get() == sequence_number,
         "{at}: Alice -> Bob unexpected segment"
     );
     assert!(

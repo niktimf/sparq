@@ -9,7 +9,7 @@ use crate::{Error, KcpResult, SequenceNumber, Timestamp};
 
 /// Received part of a message.
 struct Fragment {
-    sn: SequenceNumber,
+    sequence_number: SequenceNumber,
     /// Fragments that follow in the same message; zero ends it.
     remaining: u8,
     data: Box<[u8]>,
@@ -18,7 +18,7 @@ struct Fragment {
 impl From<Segment<'_>> for Fragment {
     fn from(segment: Segment<'_>) -> Self {
         Self {
-            sn: segment.header.sequence_number,
+            sequence_number: segment.header.sequence_number,
             remaining: segment.header.fragments_remaining,
             data: Box::from(segment.payload),
         }
@@ -33,8 +33,8 @@ struct MessageSize {
 /// Sequence number and send time echoed back to the peer in an ACK.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingAck {
-    pub(crate) sn: SequenceNumber,
-    pub(crate) ts: Timestamp,
+    pub(crate) sequence_number: SequenceNumber,
+    pub(crate) timestamp: Timestamp,
 }
 
 /// Orders received segments and collects the ACKs owed to the peer.
@@ -112,17 +112,20 @@ impl Receiver {
 
     /// Acknowledge a PUSH inside the window and keep its data once.
     pub(crate) fn accept(&mut self, segment: Segment<'_>) {
-        let sn = segment.header.sequence_number;
-        if !sn.is_before(self.next.advance(self.window)) {
+        let sequence_number = segment.header.sequence_number;
+        if !sequence_number.is_before(self.next.advance(self.window)) {
             return;
         }
-        let ts = segment.header.timestamp;
-        self.acks.push(PendingAck { sn, ts });
-        if sn.is_before(self.next) {
+        let timestamp = segment.header.timestamp;
+        self.acks.push(PendingAck {
+            sequence_number,
+            timestamp,
+        });
+        if sequence_number.is_before(self.next) {
             return;
         }
 
-        if sn == self.next && self.out_of_order.is_empty() && !self.is_full() {
+        if sequence_number == self.next && self.out_of_order.is_empty() && !self.is_full() {
             self.ready.push_back(Fragment::from(segment));
             self.next = self.next.next();
             return;
@@ -132,8 +135,8 @@ impl Receiver {
         let next = self.next;
         let place = self
             .out_of_order
-            .binary_search_by_key(&sn.distance_from(next), |fragment| {
-                fragment.sn.distance_from(next)
+            .binary_search_by_key(&sequence_number.distance_from(next), |fragment| {
+                fragment.sequence_number.distance_from(next)
             });
         if let Err(index) = place {
             self.out_of_order.insert(index, Fragment::from(segment));
@@ -147,7 +150,7 @@ impl Receiver {
             let next = self.next;
             let Some(fragment) = self
                 .out_of_order
-                .pop_front_if(|fragment| fragment.sn == next)
+                .pop_front_if(|fragment| fragment.sequence_number == next)
             else {
                 break;
             };
@@ -201,7 +204,10 @@ impl Receiver {
 
     pub(crate) fn recv_owned(&mut self) -> KcpResult<Box<[u8]>> {
         if let Some(fragment) = self.ready.pop_front_if(|first| first.remaining == 0) {
-            trace!(sn = fragment.sn.get(), "fragment delivered");
+            trace!(
+                sequence_number = fragment.sequence_number.get(),
+                "fragment delivered"
+            );
             self.move_ready();
             return Ok(fragment.data);
         }
@@ -224,7 +230,10 @@ impl Receiver {
     fn copy_message(&mut self, mut message: impl BufMut, count: usize) {
         for fragment in self.ready.drain(..count) {
             message.put_slice(&fragment.data);
-            trace!(sn = fragment.sn.get(), "fragment delivered");
+            trace!(
+                sequence_number = fragment.sequence_number.get(),
+                "fragment delivered"
+            );
         }
 
         self.move_ready();

@@ -94,15 +94,19 @@ fn two_batches_of_acks() -> (Kcp<Outbox>, Outbox) {
     let (mut sut, out) = stream(Latency::Low);
     sut.set_mtu(3 * KCP_OVERHEAD).unwrap();
     sut.update(0).unwrap();
-    // Пропуск сегмента 0 сохраняет исходные окно и una.
-    for sn in 1..=6 {
-        sut.input(&Segment::push(sn, b"A").encode()).unwrap();
+    // Пропуск сегмента 0 сохраняет окно и номер следующего ожидаемого
+    // сегмента.
+    for sequence_number in 1..=6 {
+        sut.input(&Segment::push(sequence_number, b"A").encode())
+            .unwrap();
     }
     (sut, out)
 }
 
 fn ack_batch(numbers: [u32; 3]) -> Vec<u8> {
-    numbers.map(|sn| Segment::ack(sn, 0).encode()).concat()
+    numbers
+        .map(|sequence_number| Segment::ack(sequence_number, 0).encode())
+        .concat()
 }
 
 #[test]
@@ -286,8 +290,9 @@ mod asynchronous {
         ready(reader.read_exact(&mut bytes)).unwrap();
         assert!(bytes == [second, fourth].concat());
 
-        for sn in [0, 1, 3] {
-            sut.input(&Segment::ack(sn, 0).encode()).unwrap();
+        for sequence_number in [0, 1, 3] {
+            sut.input(&Segment::ack(sequence_number, 0).encode())
+                .unwrap();
         }
         ready(sut.async_update(200)).unwrap();
         drop(sut);

@@ -11,24 +11,26 @@ use crate::{ConversationId, Error, KcpResult, SequenceNumber};
 /// command and echo.
 #[derive(Clone, Copy, Debug)]
 struct Control {
-    conv: ConversationId,
+    conversation_id: ConversationId,
     /// Free space in the receive window.
     window: u16,
-    una: SequenceNumber,
+    next_expected: SequenceNumber,
 }
 
 impl Control {
     /// A segment that echoes the number and time of `echo`, or zeros.
     fn segment(self, command: Command, echo: Option<PendingAck>) -> Segment<'static> {
-        let (sequence_number, timestamp) = echo.map(|ack| (ack.sn, ack.ts)).unwrap_or_default();
+        let (sequence_number, timestamp) = echo
+            .map(|ack| (ack.sequence_number, ack.timestamp))
+            .unwrap_or_default();
         let header = Header {
-            conversation_id: self.conv,
+            conversation_id: self.conversation_id,
             command,
             fragments_remaining: 0,
             receive_window: self.window,
             timestamp,
             sequence_number,
-            next_expected_sequence_number: self.una,
+            next_expected_sequence_number: self.next_expected,
         };
         Segment {
             header,
@@ -163,9 +165,9 @@ impl<'a> Flush<'a> {
         }
         let window = session.receiver.unused_window();
         Ok(Control {
-            conv: session.conversation_id(),
+            conversation_id: session.conversation_id(),
             window,
-            una: session.receiver.next(),
+            next_expected: session.receiver.next(),
         })
     }
 
@@ -206,11 +208,11 @@ impl<'a> Flush<'a> {
         }
         session.outgoing.probes_sent();
         let stamp = Stamp {
-            conv: control.conv,
+            conversation_id: control.conversation_id,
             now: session.clock.now(),
-            ts: session.clock.timestamp(),
+            timestamp: session.clock.timestamp(),
             window: control.window,
-            una: control.una,
+            next_expected: control.next_expected,
         };
         let batch = session.outgoing.begin_send(stamp);
         Self::fill_data(session, batch)

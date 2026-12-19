@@ -5,7 +5,7 @@ use crate::{KcpResult, SequenceNumber};
 
 /// A queued fragment gets its sequence number on entering the send window.
 pub(super) struct Fragment<N = ()> {
-    pub(super) sn: N,
+    pub(super) sequence_number: N,
     /// Number of following fragments, zero in stream mode.
     pub(super) remaining: u8,
     bytes: BytesMut,
@@ -21,7 +21,7 @@ impl Fragment {
         bytes.resize(KCP_OVERHEAD, 0);
         bytes.extend_from_slice(data);
         Self {
-            sn: (),
+            sequence_number: (),
             remaining,
             bytes,
             has_prefix: true,
@@ -30,7 +30,7 @@ impl Fragment {
 
     pub(super) fn new(remaining: u8, bytes: BytesMut) -> Self {
         Self {
-            sn: (),
+            sequence_number: (),
             remaining,
             bytes,
             has_prefix: false,
@@ -52,9 +52,9 @@ impl Fragment {
         self.bytes.extend_from_slice(data);
     }
 
-    pub(super) fn number(self, sn: SequenceNumber) -> Fragment<SequenceNumber> {
+    pub(super) fn number(self, sequence_number: SequenceNumber) -> Fragment<SequenceNumber> {
         Fragment {
-            sn,
+            sequence_number,
             remaining: self.remaining,
             bytes: self.bytes,
             has_prefix: self.has_prefix,

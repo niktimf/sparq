@@ -188,8 +188,8 @@ fn the_largest_measurable_round_trip_limits_the_next_timeout_to_a_minute(
 ) {
     let (mut sut, out) = stream(Latency::Low);
     sut.update(10_000).unwrap();
-    let ts = 10_000_u32.wrapping_sub(HALF_TURN - 1);
-    sut.input(&Segment::ack(0, ts).encode().repeat(acks))
+    let timestamp = 10_000_u32.wrapping_sub(HALF_TURN - 1);
+    sut.input(&Segment::ack(0, timestamp).encode().repeat(acks))
         .unwrap();
     sut.send(b"A").unwrap();
 

@@ -97,8 +97,8 @@ fn header_timestamps_count_whole_milliseconds_from_the_first_update() {
 
     let packet = one_packet(&out);
     // Отметка идёт после номера разговора, команды, фрагмента и окна.
-    let ts = (&packet[8..]).get_u32_le();
-    assert!(ts == 1240);
+    let timestamp = (&packet[8..]).get_u32_le();
+    assert!(timestamp == 1240);
 }
 
 #[rstest]
