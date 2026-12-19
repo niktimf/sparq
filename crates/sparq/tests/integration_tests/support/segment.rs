@@ -3,8 +3,6 @@ use bytes::Buf;
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_oneof, Just, Strategy};
 
-use super::outbox::Outbox;
-
 // Команды и порядок полей заголовка KCP из ikcp.c.
 pub(crate) const PUSH: u8 = 81;
 pub(crate) const ACK: u8 = 82;
@@ -15,12 +13,12 @@ pub(crate) const WINDOW_TELL: u8 = 84;
 pub(crate) struct Segment {
     pub(crate) conversation_id: u32,
     pub(crate) command: u8,
-    fragments_remaining: u8,
-    receive_window: u16,
-    timestamp: u32,
+    pub(crate) fragments_remaining: u8,
+    pub(crate) receive_window: u16,
+    pub(crate) timestamp: u32,
     sequence_number: u32,
     pub(crate) next_expected_sequence_number: u32,
-    data: Vec<u8>,
+    pub(crate) data: Vec<u8>,
 }
 
 impl Segment {
@@ -144,8 +142,7 @@ fn next_number(bytes: &mut &[u8], command: u8) -> Option<u32> {
 }
 
 // В одной датаграмме может быть несколько сегментов.
-pub(crate) fn numbers(out: &Outbox, command: u8) -> Vec<u32> {
-    let packets = out.take();
+pub(crate) fn numbers(packets: &[Vec<u8>], command: u8) -> Vec<u32> {
     packets
         .iter()
         .flat_map(|packet| {

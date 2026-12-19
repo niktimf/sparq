@@ -1,23 +1,14 @@
 use assert2::assert;
-use sparq::{Error, Kcp};
-
-use super::outbox::Outbox;
+use sparq::{MessageSession, ReceiveError};
 
 #[track_caller]
-pub(crate) fn one_packet(output: &Outbox) -> Vec<u8> {
-    let packets = output.take();
-    let [packet] = <[_; 1]>::try_from(packets).unwrap();
-    packet
+pub(crate) fn expect_empty(peer: &mut MessageSession) {
+    assert!(let Err(ReceiveError::NoMessage) = peer.recv_message(&mut []));
 }
 
 #[track_caller]
-pub(crate) fn expect_empty(peer: &mut Kcp<Outbox>) {
-    assert!(let Err(Error::NoMessage) = peer.recv(&mut []));
-}
-
-#[track_caller]
-pub(crate) fn expect_message(peer: &mut Kcp<Outbox>, expected: &[u8]) {
+pub(crate) fn expect_message(peer: &mut MessageSession, expected: &[u8]) {
     let mut buffer = vec![0; expected.len()];
-    let count = peer.recv(&mut buffer).unwrap();
+    let count = peer.recv_message(&mut buffer).unwrap();
     assert!(&buffer[..count] == expected);
 }

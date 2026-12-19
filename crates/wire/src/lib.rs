@@ -10,6 +10,6 @@ mod serial;
 pub use command::Command;
 pub use conversation::ConversationId;
 pub use error::{DecodeError, EncodeError};
-pub use fields::{get_conv, get_sn, set_conv};
-pub use segment::{decode, Header, Segment, KCP_OVERHEAD};
+pub use fields::{conversation_id, sequence_number, set_conversation_id};
+pub use segment::{decode, Header, Segment, HEADER_LEN};
 pub use serial::{SequenceNumber, Timestamp};

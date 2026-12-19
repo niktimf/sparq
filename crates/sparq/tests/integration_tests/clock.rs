@@ -1,132 +1,100 @@
 use std::time::{Duration, Instant};
 
 use assert2::{assert, check};
-use bytes::Buf;
 use rstest::rstest;
-use sparq::{Latency, Timestamp};
+use sparq::wire::decode;
+use sparq::Settings;
 
-use crate::support::expect::one_packet;
 use crate::support::segment::Segment;
-use crate::support::sessions::stream;
-use crate::support::timers::{push_offsets, push_times};
+use crate::support::sessions::{drain, low_latency, ms, one, small, stream};
 
-const fn ms(millis: u64) -> Duration {
-    Duration::from_millis(millis)
-}
+const TURN: Duration = ms(1 << 32);
 
-// Первый повтор в режиме nodelay ждёт 200 мс. Часы приложения уходят на
-// час назад через 100 мс после отправки, и оставшиеся 100 мс отсчитываются
-// от нового значения часов.
 #[test]
-fn after_the_clock_goes_back_an_hour_the_retry_waits_the_rest_of_its_timeout() {
-    const START: u32 = 5_000_000;
-    const HOUR_MS: u32 = 3_600_000;
-    let (mut sut, out) = stream(Latency::Low);
-    sut.send(b"A").unwrap();
-    let jumped = START + 100 - HOUR_MS;
-    let moments = [START, START + 100]
-        .into_iter()
-        .chain((jumped..=jumped + 200).step_by(20));
+fn the_clock_never_runs_backward_and_the_retry_keeps_its_deadline() {
+    let origin = Instant::now();
+    let mut sut = stream(low_latency(), origin);
+    let start = origin + ms(3_600_000);
+    sut.write(b"A").unwrap();
+    one(sut.update_at(start), start);
+    assert!(sut.update_at(start + ms(100)).datagram().is_none());
 
-    let sent = push_times(&mut sut, &out, moments, 0, b"A");
+    assert!(sut.update_at(origin).datagram().is_none());
 
-    assert!(sent == [START, jumped + 100]);
+    check!(sut.next_update_at(origin) == start + ms(120));
+    check!(sut.flush_at(start + ms(199)).datagram().is_none());
+    check!(sut.flush_at(start + ms(200)).datagram().is_some());
 }
 
 #[test]
-fn after_thirty_days_without_updates_the_next_update_resends() {
-    const MONTH: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-    let start = Instant::now();
-    let (mut sut, out) = stream(Latency::Low);
-    sut.send(b"A").unwrap();
+fn a_round_trip_spanning_timestamp_wrap_uses_local_elapsed_time() {
+    let origin = Instant::now();
+    let mut sut = stream(low_latency(), origin);
+    let sent = origin + TURN - ms(100);
+    sut.write(b"A").unwrap();
+    one(sut.flush_at(sent), sent);
 
-    let sent = push_offsets(&mut sut, &out, start, [Duration::ZERO, MONTH], 0, b"A");
+    sut.input_at(
+        origin + TURN + ms(50),
+        &Segment::ack(0, u32::MAX - 99).encode(),
+    )
+    .unwrap();
 
-    assert!(sent == [Duration::ZERO, MONTH]);
+    check!(sut.stats().srtt == Some(ms(150)));
+    check!(sut.stats().rttvar == Some(ms(75)));
+    check!(sut.stats().rto == ms(450));
 }
 
-// Через 2^32 мс после первого обновления отметка в заголовке проходит через
-// ноль. ACK с отметкой за 100 мс до перехода приходит через 50 мс после
-// него: RTT 150 мс, вариация 75 мс, таймаут 150 + 4 * 75 = 450 мс.
-#[rstest]
-#[case::before(449, &[ms(20)])]
-#[case::due(450, &[ms(20), ms(470)])]
-fn a_round_trip_across_the_timestamp_wrap_sets_the_next_timeout(
-    #[case] elapsed_ms: u64,
-    #[case] expected: &[Duration],
-) {
-    const TURN: Duration = Duration::from_millis(1 << 32);
-    let start = Instant::now();
-    let (mut sut, out) = stream(Latency::Low);
-    sut.update_at(start).unwrap();
-    let acked = start + TURN + ms(50);
-    sut.update_at(acked).unwrap();
-    sut.input(&Segment::ack(0, u32::MAX - 99).encode()).unwrap();
-    sut.send(b"A").unwrap();
-
-    let offsets = [ms(20), ms(20 + elapsed_ms)];
-    let sent = push_offsets(&mut sut, &out, acked, offsets, 0, b"A");
-
-    assert!(sent == expected);
-}
-
-// Ни один вызов не продвигает часы на целую миллисекунду, а повтор всё равно
-// уходит через 200 мс.
 #[test]
 fn a_thousand_updates_half_a_millisecond_apart_resend_after_two_hundred_milliseconds() {
     const HALF_MS: Duration = Duration::from_micros(500);
     let start = Instant::now();
-    let (mut sut, out) = stream(Latency::Low);
-    sut.send(b"A").unwrap();
-    let offsets = (0..1000).map(|step| HALF_MS * step);
+    let mut sut = stream(low_latency(), start);
+    sut.write(b"A").unwrap();
 
-    let sent = push_offsets(&mut sut, &out, start, offsets, 0, b"A");
+    let sent: Vec<_> = (0..1000)
+        .map(|step| HALF_MS * step)
+        .filter(|offset| {
+            let now = start + *offset;
+            !drain(sut.update_at(now), now).is_empty()
+        })
+        .collect();
 
     assert!(sent == [Duration::ZERO, ms(200)]);
 }
 
-#[test]
-fn header_timestamps_count_whole_milliseconds_from_the_first_update() {
-    let start = Instant::now();
-    let (mut sut, out) = stream(Latency::Low);
-    sut.update_at(start).unwrap();
-    sut.send(b"A").unwrap();
-
-    sut.update_at(start + Duration::from_micros(1_240_700))
-        .unwrap();
-
-    let packet = one_packet(&out);
-    // Отметка идёт после номера разговора, команды, фрагмента и окна.
-    let timestamp = (&packet[8..]).get_u32_le();
-    assert!(timestamp == 1240);
-}
-
 #[rstest]
-#[case::ordinary(5_000, 5_020)]
-#[case::wrap(u32::MAX - 19, 0)]
-fn the_header_clock_keeps_the_first_millisecond_reading_as_its_base(
-    #[case] start: u32,
-    #[case] now: u32,
+#[case::ordinary(Duration::from_micros(1_240_700), 1240)]
+#[case::before_wrap(TURN-ms(1),u32::MAX)]
+#[case::wrap(TURN, 0)]
+#[case::after_wrap(TURN+ms(1),1)]
+fn header_timestamps_count_whole_milliseconds_from_creation(
+    #[case] elapsed: Duration,
+    #[case] expected: u32,
 ) {
-    let (mut sut, out) = stream(Latency::Low);
-    sut.update(start).unwrap();
-    sut.send(b"A").unwrap();
+    let origin = Instant::now();
+    let mut sut = stream(low_latency(), origin);
+    sut.write(b"A").unwrap();
+    let now = origin + elapsed;
 
-    sut.update(now).unwrap();
+    let packet = one(sut.update_at(now), now);
 
-    let packet = one_packet(&out);
-    let timestamp = Timestamp::from_millis((&packet[8..]).get_u32_le());
-    assert!(timestamp == Timestamp::from_millis(now));
+    check!(decode(&packet).unwrap().0.header.timestamp.as_millis() == expected);
 }
 
 #[test]
-fn before_the_first_update_the_next_update_is_due_now() {
-    let now = Instant::now();
-    let (sut, _) = stream(Latency::Low);
+fn the_next_packet_is_stamped_at_the_previous_confirmation() {
+    let origin = Instant::now();
+    let mut sut = stream(small(2), origin);
+    sut.write(&[1; 27]).unwrap();
 
-    let due = sut.next_update_at(now);
+    let mut flush = sut.flush_at(origin + ms(20));
+    let first = decode(flush.datagram().unwrap()).unwrap().0.header;
+    flush.advance(origin + ms(50));
+    let second = decode(flush.datagram().unwrap()).unwrap().0.header;
 
-    assert!(due == now);
+    check!(first.timestamp.as_millis() == 20);
+    check!(second.timestamp.as_millis() == 50);
 }
 
 #[rstest]
@@ -137,10 +105,13 @@ fn before_the_first_update_the_next_update_is_due_now() {
 fn the_next_update_is_due_at_the_next_flush_but_not_before_now(
     #[case] elapsed_ms: u64,
     #[case] wait_ms: u64,
+    #[values(0,1u64<<31,1u64<<32)] boundary: u64,
 ) {
-    let start = Instant::now();
-    let (mut sut, _) = stream(Latency::Low);
-    sut.update_at(start).unwrap();
+    let origin = Instant::now();
+    let mut sut = stream(low_latency(), origin);
+    let start = origin + ms(boundary.saturating_sub(20));
+    assert!(sut.next_update_at(start) == start);
+    drain(sut.update_at(start), start);
     let now = start + ms(elapsed_ms);
 
     let due = sut.next_update_at(now);
@@ -148,18 +119,69 @@ fn the_next_update_is_due_at_the_next_flush_but_not_before_now(
     assert!(due == now + ms(wait_ms));
 }
 
-// До переключения прошло 100 мс по часам u32. Переключение не двигает время
-// сессии, поэтому повтор ждёт ещё 100 мс по часам Instant.
 #[test]
-fn switching_to_instants_keeps_the_session_time() {
-    let (mut sut, out) = stream(Latency::Low);
-    sut.send(b"A").unwrap();
-    let millis = push_times(&mut sut, &out, [5_000, 5_100], 0, b"A");
-    let switched = Instant::now();
-    let offsets = [Duration::ZERO, ms(80), ms(100)];
+fn early_forced_and_ack_only_flushes_preserve_the_periodic_schedule() {
+    let now = Instant::now();
+    let mut sut = stream(low_latency(), now);
+    drain(sut.flush_at(now), now);
+    sut.input_at(now, &Segment::push(0, b"x").encode()).unwrap();
+    one(sut.flush_acks_at(now + ms(1)), now + ms(1));
+    sut.write(b"y").unwrap();
 
-    let instants = push_offsets(&mut sut, &out, switched, offsets, 0, b"A");
+    one(sut.flush_at(now + ms(9)), now + ms(9));
 
-    check!(millis == [5_000]);
-    check!(instants == [ms(100)]);
+    check!(sut.next_update_at(now + ms(9)) == now + ms(20));
+    sut.write(b"z").unwrap();
+    check!(sut.update_at(now + ms(19)).datagram().is_none());
+    check!(sut.update_at(now + ms(20)).datagram().is_some());
+}
+
+#[rstest]
+#[case::shortened(5000, 10, 15)]
+#[case::lengthened(10, 5000, 10)]
+fn the_first_deadline_after_an_interval_change_preserves_the_earlier_wakeup(
+    #[case] old: u64,
+    #[case] new: u64,
+    #[case] due: u64,
+) {
+    let now = Instant::now();
+    let interval = ms(old);
+    let mut sut = stream(
+        Settings {
+            interval,
+            ..low_latency()
+        },
+        now,
+    );
+    drain(sut.update_at(now), now);
+    let interval = ms(new);
+
+    sut.set_settings(
+        Settings {
+            interval,
+            ..low_latency()
+        },
+        now + ms(5),
+    )
+    .unwrap();
+
+    check!(sut.next_update_at(now + ms(5)) == now + ms(due));
+}
+
+#[rstest]
+#[case::just_late(1, 20)]
+#[case::still_in_first_interval(19, 20)]
+#[case::whole_interval_missed(20, 40)]
+#[case::more_than_one_interval_missed(21, 41)]
+fn a_late_first_update_keeps_the_original_phase_until_an_interval_is_missed(
+    #[case] elapsed: u64,
+    #[case] expected: u64,
+) {
+    let origin = Instant::now();
+    let mut sut = stream(low_latency(), origin);
+    let now = origin + ms(elapsed);
+
+    drain(sut.update_at(now), now);
+
+    check!(sut.next_update_at(now) == origin + ms(expected));
 }

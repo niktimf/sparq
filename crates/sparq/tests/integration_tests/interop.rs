@@ -1,7 +1,8 @@
-use assert2::assert;
+use std::time::Instant;
 
-use crate::support::expect::{expect_empty, expect_message, one_packet};
-use crate::support::sessions::{low_latency, session, widen_windows};
+use crate::support::expect::{expect_empty, expect_message};
+use crate::support::sessions::{ms, one, session, wide};
+use assert2::assert;
 
 // ikcp.c and kcp-core 0.3.1 produced the same three datagrams.
 const PING: &[u8] = include_bytes!("fixtures/ping.bin");
@@ -10,48 +11,43 @@ const ACK: &[u8] = include_bytes!("fixtures/ack.bin");
 
 #[test]
 fn the_sender_accepts_the_reference_reply_and_matches_both_outgoing_packets() {
-    let (mut sut, output) = session();
-    sut.set_mtu(256).unwrap();
-    widen_windows(&mut sut);
-    sut.set_settings(low_latency());
-    sut.update(0).unwrap();
+    let start = Instant::now();
+    let mut sut = session(wide(256), start);
+    assert!(sut.update_at(start).datagram().is_none());
 
-    sut.send(b"ping").unwrap();
-    sut.update(20).unwrap();
-    assert!(one_packet(&output) == PING);
-    assert!(sut.pending_segments() == 1);
+    sut.send_message(b"ping").unwrap();
+    let now = start + ms(20);
+    assert!(one(sut.update_at(now), now) == PING);
+    assert!(sut.stats().in_flight.segments == 1);
 
-    sut.update(40).unwrap();
-    assert!(output.is_empty());
-    sut.input(REPLY).unwrap();
+    let now = start + ms(40);
+    assert!(sut.update_at(now).datagram().is_none());
+    sut.input_at(now, REPLY).unwrap();
     expect_message(&mut sut, b"pong");
     expect_empty(&mut sut);
-    sut.update(60).unwrap();
-    assert!(one_packet(&output) == ACK);
-    assert!(sut.pending_segments() == 0);
+    let now = start + ms(60);
+    assert!(one(sut.update_at(now), now) == ACK);
+    assert!(sut.stats().in_flight.segments == 0);
 }
 
 #[test]
 fn the_responder_matches_the_reference_reply_and_accepts_the_final_ack() {
-    let (mut sut, output) = session();
-    sut.set_mtu(256).unwrap();
-    widen_windows(&mut sut);
-    sut.set_settings(low_latency());
-    sut.update(0).unwrap();
+    let start = Instant::now();
+    let mut sut = session(wide(256), start);
+    assert!(sut.update_at(start).datagram().is_none());
 
-    sut.update(20).unwrap();
-    assert!(output.is_empty());
-    sut.input(PING).unwrap();
+    let now = start + ms(20);
+    assert!(sut.update_at(now).datagram().is_none());
+    sut.input_at(now, PING).unwrap();
     expect_message(&mut sut, b"ping");
     expect_empty(&mut sut);
 
-    sut.send(b"pong").unwrap();
-    sut.update(40).unwrap();
-    assert!(one_packet(&output) == REPLY);
-    assert!(sut.pending_segments() == 1);
+    sut.send_message(b"pong").unwrap();
+    let now = start + ms(40);
+    assert!(one(sut.update_at(now), now) == REPLY);
+    assert!(sut.stats().in_flight.segments == 1);
 
-    sut.input(ACK).unwrap();
-    assert!(sut.pending_segments() == 0);
+    sut.input_at(start + ms(60), ACK).unwrap();
+    assert!(sut.stats().in_flight.segments == 0);
     expect_empty(&mut sut);
-    assert!(output.is_empty());
 }

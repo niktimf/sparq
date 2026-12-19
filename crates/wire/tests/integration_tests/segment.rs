@@ -4,8 +4,8 @@ use proptest::collection::vec;
 use proptest::prelude::{any, prop_assert_eq, prop_oneof, proptest, Just};
 use rstest::rstest;
 use sparq_wire::{
-    decode, get_sn, Command, ConversationId, DecodeError, Header, Segment, SequenceNumber,
-    Timestamp,
+    conversation_id, decode, sequence_number, set_conversation_id, Command, ConversationId,
+    DecodeError, Header, Segment, SequenceNumber, Timestamp,
 };
 
 // Заголовок KCP и три байта данных в порядке полей ikcp.c.
@@ -17,7 +17,7 @@ fn push() -> Segment<'static> {
     Segment {
         header: Header {
             conversation_id: ConversationId::new(0x0403_0201),
-            command: Command::Push,
+            command: Command::Data,
             fragments_remaining: 5,
             receive_window: 0x0706,
             timestamp: Timestamp::from_millis(0x0b0a_0908),
@@ -78,10 +78,10 @@ fn the_first_segment_borrows_its_payload_and_leaves_the_next_segment_untouched()
 }
 
 #[rstest]
-#[case::push(81, Command::Push)]
+#[case::push(81, Command::Data)]
 #[case::ack(82, Command::Ack)]
-#[case::window_ask(83, Command::Wask)]
-#[case::window_tell(84, Command::Wins)]
+#[case::window_ask(83, Command::WindowQuery)]
+#[case::window_tell(84, Command::WindowReport)]
 fn a_header_without_payload_is_a_complete_segment(#[case] code: u8, #[case] command: Command) {
     let mut header = [0; 24];
     header[4] = code;
@@ -103,10 +103,18 @@ fn an_incomplete_header_reports_the_input_size(#[case] size: usize) {
     assert!(actual == size);
 }
 
-#[test]
-#[should_panic]
-fn reading_the_sequence_number_requires_the_last_header_byte() {
-    get_sn(&PUSH[..23]);
+#[rstest]
+#[case::empty(0)]
+#[case::id_only(4)]
+#[case::missing_last_byte(23)]
+fn all_field_accessors_reject_an_incomplete_header_without_modifying_it(#[case] len: usize) {
+    let mut input = PUSH[..len].to_vec();
+    let expected = DecodeError::TruncatedHeader { len };
+
+    check!(conversation_id(&input) == Err(expected));
+    check!(sequence_number(&input) == Err(expected));
+    check!(set_conversation_id(&mut input, ConversationId::new(7)) == Err(expected));
+    check!(input == PUSH[..len]);
 }
 
 #[rstest]
@@ -118,7 +126,7 @@ fn the_sequence_number_is_available_despite_an_unknown_command_and_missing_data(
     let mut bytes = PUSH[..len].to_vec();
     bytes[4] = 0;
 
-    let number = get_sn(&bytes);
+    let number = sequence_number(&bytes).unwrap();
 
     assert!(number == SequenceNumber::from(0x0f0e_0d0c));
 }
@@ -155,7 +163,7 @@ proptest! {
     fn every_segment_round_trips_without_consuming_the_suffix(
         conversation_id in any::<u32>(),
         command in prop_oneof![
-            Just(Command::Push), Just(Command::Ack), Just(Command::Wask), Just(Command::Wins),
+            Just(Command::Data), Just(Command::Ack), Just(Command::WindowQuery), Just(Command::WindowReport),
         ],
         fragments_remaining in any::<u8>(),
         receive_window in any::<u16>(),

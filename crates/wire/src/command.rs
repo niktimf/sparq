@@ -5,17 +5,17 @@ use crate::DecodeError;
 #[repr(u8)]
 pub enum Command {
     /// Send a data fragment.
-    Push = 81,
+    Data = 81,
     /// Acknowledge a received fragment.
     Ack = 82,
     /// Ask the peer for its available receive window.
-    Wask = 83,
+    WindowQuery = 83,
     /// Report the available receive window to the peer.
-    Wins = 84,
+    WindowReport = 84,
 }
 
 impl Command {
-    const ALL: [Self; 4] = [Self::Push, Self::Ack, Self::Wask, Self::Wins];
+    const ALL: [Self; 4] = [Self::Data, Self::Ack, Self::WindowQuery, Self::WindowReport];
 }
 
 impl From<Command> for u8 {

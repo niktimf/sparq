@@ -1,165 +1,91 @@
-use assert2::{assert, check};
-use rstest::rstest;
-use sparq::{ConversationId, Error, Kcp};
+use std::time::Instant;
 
-use crate::support::outbox::Outbox;
+use assert2::{assert, check};
+use bytes::BytesMut;
+use rstest::rstest;
+use sparq::{InputError, ReceiveError};
+
 use crate::support::payload::payload;
 use crate::support::segment::Segment;
-use crate::support::sessions::{low_latency, session};
+use crate::support::sessions::{drain, low_latency, session, wide};
 
-// Размеры из сравнения реализаций KCP в docs/kcp-comparison.md.
-const MTU: usize = 256;
 const MSS: usize = 232;
 
-#[track_caller]
-fn read_after_short_buffer(receiver: &mut Kcp<Outbox>, expected: &[u8]) {
-    let mut buf = vec![0; expected.len()];
-    let short = &mut buf[..expected.len() - 1];
-
-    assert!(receiver.next_message_len().unwrap() == expected.len());
-    assert!(let Err(Error::BufferTooSmall { needed, available }) = receiver.recv(short));
-    assert!(needed == expected.len());
-    assert!(available == expected.len() - 1);
-    assert!(receiver.next_message_len().unwrap() == expected.len());
-
-    let received = receiver.recv(&mut buf).unwrap();
-    check!(received == expected.len());
-    check!(buf == expected);
-}
-
 #[rstest]
+#[case::empty(0, 1)]
+#[case::single_byte(1, 1)]
 #[case::below_mss(MSS - 1, 1)]
 #[case::at_mss(MSS, 1)]
 #[case::above_mss(MSS + 1, 2)]
+#[case::last_fragment(126 * MSS + 1, 127)]
+#[case::maximum(127 * MSS, 127)]
 fn messages_keep_their_boundaries_across_fragments(#[case] len: usize, #[case] fragments: usize) {
-    let out = Outbox::default();
-    let mut alice = Kcp::new(ConversationId::new(7), out.clone());
-    let mut bob = Kcp::new(ConversationId::new(7), Outbox::default());
-    alice.set_mtu(MTU).unwrap();
-    bob.set_mtu(MTU).unwrap();
-    alice.set_settings(low_latency());
+    let now = Instant::now();
+    let mut alice = session(wide(256), now);
+    let mut bob = session(low_latency(), now);
     let message = payload(len);
+    let mut buffer = BytesMut::from(message.as_slice());
 
-    assert!(alice.send(&message).unwrap() == len);
-    assert!(alice.pending_segments() == fragments);
-    assert!(alice.send(b"end").unwrap() == 3);
-    alice.update(0).unwrap();
-    for datagram in out.take() {
-        bob.input(&datagram).unwrap();
+    alice.send_message_buffer(&mut buffer).unwrap();
+    check!(buffer.is_empty());
+    check!(alice.stats().queued.segments == fragments);
+    alice.send_message(b"end").unwrap();
+    for datagram in drain(alice.update_at(now), now) {
+        bob.input_at(now, &datagram).unwrap();
     }
 
-    read_after_short_buffer(&mut bob, &message);
-    read_after_short_buffer(&mut bob, b"end");
-    assert!(let Err(Error::NoMessage) = bob.recv(&mut [0; MTU]));
+    check!(bob.next_message_len().unwrap() == len);
+    check!(*bob.recv_message_owned().unwrap() == message[..]);
+    check!(&*bob.recv_message_owned().unwrap() == b"end");
+    check!(let Err(ReceiveError::NoMessage) = bob.next_message_len());
+    check!(let Err(ReceiveError::NoMessage) = bob.recv_message_owned());
 }
 
 #[test]
-fn an_incomplete_message_waits_for_its_last_fragment() {
-    let out = Outbox::default();
-    let mut alice = Kcp::new(ConversationId::new(7), out.clone());
-    let mut bob = Kcp::new(ConversationId::new(7), Outbox::default());
-    alice.set_mtu(MTU).unwrap();
-    bob.set_mtu(MTU).unwrap();
-    alice.set_settings(low_latency());
-    let message = payload(MSS + 1);
-    alice.send(&message).unwrap();
-    alice.update(0).unwrap();
-    let packets = out.take();
-    assert!(let [first, last] = packets.as_slice());
-
-    bob.input(first).unwrap();
-    assert!(let Err(Error::IncompleteMessage) = bob.next_message_len());
-    assert!(let Err(Error::IncompleteMessage) = bob.recv(&mut [0; MTU]));
-
-    bob.input(last).unwrap();
-    read_after_short_buffer(&mut bob, &message);
-    assert!(let Err(Error::NoMessage) = bob.recv(&mut [0; MTU]));
-}
-
-#[test]
-fn owned_messages_wait_for_all_fragments_and_keep_their_boundaries() {
-    let (mut sender, out) = session();
-    let (mut sut, _) = session();
-    sender.set_mtu(MTU).unwrap();
-    sender.set_settings(low_latency());
-    let message = payload(MSS + 1);
-    sender.send(&message).unwrap();
-    sender.send(b"end").unwrap();
-    sender.update(0).unwrap();
-    let packets = out.take();
-    assert!(let [first, last] = packets.as_slice());
-
-    sut.input(first).unwrap();
-    assert!(let Err(Error::IncompleteMessage) = sut.recv_owned());
-    sut.input(last).unwrap();
-    let assembled = sut.recv_owned().unwrap();
-    let single = sut.recv_owned().unwrap();
-
-    check!(*assembled == message[..]);
-    check!(&*single == b"end");
-    check!(let Err(Error::NoMessage) = sut.recv_owned());
-}
-
-#[test]
-fn an_early_end_marker_still_waits_for_the_announced_fragment_count() {
-    let (mut sut, _) = session();
-    sut.input(&Segment::fragment(0, 2, b"A").encode()).unwrap();
-    sut.input(&Segment::push(1, b"B").encode()).unwrap();
-
-    assert!(let Err(Error::IncompleteMessage) = sut.recv_owned());
-    sut.input(&Segment::push(2, b"C").encode()).unwrap();
-
-    read_after_short_buffer(&mut sut, b"AB");
-    assert!(&*sut.recv_owned().unwrap() == b"C");
-}
-
-#[rstest]
-#[case::first_zero(0)]
-#[case::queue_end(1)]
-fn an_understated_fragment_count_does_not_truncate_the_message(#[case] last: u8) {
-    let (mut sut, _) = session();
-    sut.input(&Segment::fragment(0, 1, b"A").encode()).unwrap();
-    sut.input(&Segment::fragment(1, 1, b"BC").encode()).unwrap();
-    sut.input(&Segment::fragment(2, last, b"D").encode())
+fn an_incomplete_message_waits_for_the_last_fragment_and_a_large_enough_buffer() {
+    let now = Instant::now();
+    let mut sut = session(low_latency(), now);
+    sut.input_at(now, &Segment::fragment(0, 1, b"ab").encode())
         .unwrap();
 
-    let size = sut.next_message_len().unwrap();
-    let message = sut.recv_owned().unwrap();
+    check!(let Err(ReceiveError::IncompleteMessage) = sut.next_message_len());
+    check!(let Err(ReceiveError::IncompleteMessage) = sut.recv_message(&mut [0; 3]));
+    check!(let Err(ReceiveError::IncompleteMessage) = sut.recv_message_owned());
 
-    check!(size == 4);
-    check!(&*message == b"ABCD");
-    check!(let Err(Error::NoMessage) = sut.next_message_len());
+    sut.input_at(now, &Segment::push(1, b"c").encode()).unwrap();
+    check!(let Err(ReceiveError::BufferTooSmall { needed: 3, available: 2 }) = sut.recv_message(&mut [0; 2]));
+    check!(sut.next_message_len().unwrap() == 3);
+    let mut buf = [0; 3];
+    check!(sut.recv_message(&mut buf).unwrap() == 3);
+    check!(&buf == b"abc");
+    check!(let Err(ReceiveError::NoMessage) = sut.recv_message(&mut buf));
 }
 
 #[rstest]
-#[case::below_mss(MSS - 1, MTU)]
-#[case::at_mss(MSS, MTU)]
-#[case::above_mss(MSS + 1, MTU)]
-#[case::smaller_receiver_mtu(MSS, 128)]
-fn stream_bytes_can_be_read_before_the_next_segment_arrives(
-    #[case] len: usize,
-    #[case] receiver_mtu: usize,
-) {
-    let out = Outbox::default();
-    let mut alice = Kcp::new_stream(ConversationId::new(7), out.clone());
-    let mut bob = Kcp::new_stream(ConversationId::new(7), Outbox::default());
-    alice.set_mtu(MTU).unwrap();
-    bob.set_mtu(receiver_mtu).unwrap();
-    alice.set_settings(low_latency());
-    let data = payload(len);
-    let stream = [data.as_slice(), b"end"].concat();
+#[case::early_end(2, 0)]
+#[case::unchanged(1, 1)]
+#[case::increasing(1, 2)]
+fn broken_fragment_countdown_is_reported_by_each_reader(#[case] first: u8, #[case] second: u8) {
+    let now = Instant::now();
+    let mut sut = session(low_latency(), now);
+    sut.input_at(now, &Segment::fragment(0, first, b"A").encode())
+        .unwrap();
+    sut.input_at(now, &Segment::fragment(1, second, b"B").encode())
+        .unwrap();
 
-    assert!(alice.send(&data).unwrap() == len);
-    assert!(alice.send(b"end").unwrap() == 3);
-    alice.update(0).unwrap();
-    let packets = out.take();
-    assert!(let [first, last] = packets.as_slice());
+    check!(let Err(ReceiveError::InvalidFragments) = sut.next_message_len());
+    check!(let Err(ReceiveError::InvalidFragments) = sut.recv_message(&mut [0; 3]));
+    check!(let Err(ReceiveError::InvalidFragments) = sut.recv_message_owned());
+}
 
-    bob.input(first).unwrap();
-    read_after_short_buffer(&mut bob, &stream[..MSS]);
-    assert!(let Err(Error::NoMessage) = bob.recv(&mut [0; MTU]));
+#[test]
+fn a_fragment_promising_127_more_segments_is_rejected_before_delivery() {
+    let now = Instant::now();
+    let mut sut = session(low_latency(), now);
 
-    bob.input(last).unwrap();
-    read_after_short_buffer(&mut bob, &stream[MSS..]);
-    assert!(let Err(Error::NoMessage) = bob.recv(&mut [0; MTU]));
+    let result = sut.input_at(now, &Segment::fragment(0, 127, b"x").encode());
+
+    assert!(let Err(InputError::InvalidFragment) = result);
+    check!(let Err(ReceiveError::NoMessage) = sut.next_message_len());
+    check!(sut.stats().pending_acks == 0);
 }

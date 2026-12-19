@@ -3,7 +3,7 @@ use bytes::{Buf, BufMut, BytesMut};
 use crate::{Command, ConversationId, DecodeError, EncodeError, SequenceNumber, Timestamp};
 
 /// Size of the fixed KCP header in bytes.
-pub const KCP_OVERHEAD: usize = 24;
+pub const HEADER_LEN: usize = 24;
 
 /// KCP header fields. The length field is derived from the payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,9 +30,9 @@ impl Header {
     /// # Errors
     /// The length field cannot represent more than `u32::MAX` bytes.
     #[inline]
-    pub fn encode(&self, payload_len: usize) -> Result<[u8; KCP_OVERHEAD], EncodeError> {
+    pub fn encode(&self, payload_len: usize) -> Result<[u8; HEADER_LEN], EncodeError> {
         let len = u32::try_from(payload_len).map_err(|_| EncodeError(payload_len))?;
-        let mut bytes = [0; KCP_OVERHEAD];
+        let mut bytes = [0; HEADER_LEN];
         let mut out = &mut bytes[..];
         out.put_u32_le(self.conversation_id.get());
         out.put_u8(u8::from(self.command));
@@ -55,7 +55,7 @@ pub struct Segment<'a> {
 
 impl Segment<'_> {
     pub fn encoded_len(&self) -> usize {
-        KCP_OVERHEAD + self.payload.len()
+        HEADER_LEN + self.payload.len()
     }
 
     /// Append the header and payload directly to the datagram.
@@ -78,21 +78,21 @@ impl Segment<'_> {
 ///
 /// # Examples
 /// ```
-/// use sparq_wire::{decode, Command, KCP_OVERHEAD};
+/// use sparq_wire::{decode, Command, HEADER_LEN};
 ///
-/// let mut datagram = [0; KCP_OVERHEAD + 3];
-/// datagram[4] = u8::from(Command::Push);
+/// let mut datagram = [0; HEADER_LEN + 3];
+/// datagram[4] = u8::from(Command::Data);
 /// datagram[20] = 2; // Two payload bytes, little-endian length.
-/// datagram[KCP_OVERHEAD..].copy_from_slice(b"hi!");
+/// datagram[HEADER_LEN..].copy_from_slice(b"hi!");
 ///
 /// let (segment, rest) = decode(&datagram)?;
 /// assert_eq!(segment.payload, b"hi");
-/// assert_eq!(segment.payload.as_ptr(), datagram[KCP_OVERHEAD..].as_ptr());
+/// assert_eq!(segment.payload.as_ptr(), datagram[HEADER_LEN..].as_ptr());
 /// assert_eq!(rest, b"!");
 /// # Ok::<(), sparq_wire::DecodeError>(())
 /// ```
 pub fn decode(mut input: &[u8]) -> Result<(Segment<'_>, &[u8]), DecodeError> {
-    if input.len() < KCP_OVERHEAD {
+    if input.len() < HEADER_LEN {
         return Err(DecodeError::TruncatedHeader { len: input.len() });
     }
 

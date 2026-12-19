@@ -2,32 +2,34 @@
 
 use bytes::{Buf, BufMut};
 
-use crate::{ConversationId, SequenceNumber, KCP_OVERHEAD};
+use crate::{ConversationId, DecodeError, SequenceNumber, HEADER_LEN};
 
-/// Read the conversation ID without validating the command or payload.
-///
-/// # Panics
-/// Panics if `buf` is shorter than [`KCP_OVERHEAD`].
-pub fn get_conv(mut buf: &[u8]) -> ConversationId {
-    assert!(buf.len() >= KCP_OVERHEAD);
-    ConversationId::from(buf.get_u32_le())
+fn first_header(buf: &[u8]) -> Result<&[u8], DecodeError> {
+    buf.get(..HEADER_LEN)
+        .ok_or(DecodeError::TruncatedHeader { len: buf.len() })
 }
 
-/// Replace the conversation ID of the first segment.
-///
-/// # Panics
-/// Panics if `buf` is shorter than [`KCP_OVERHEAD`].
-pub fn set_conv(mut buf: &mut [u8], conversation_id: ConversationId) {
-    assert!(buf.len() >= KCP_OVERHEAD);
-    buf.put_u32_le(conversation_id.get());
+/// Read the conversation ID without validating the command or payload.
+pub fn conversation_id(buf: &[u8]) -> Result<ConversationId, DecodeError> {
+    let mut header = first_header(buf)?;
+    let id = header.get_u32_le();
+    Ok(ConversationId::from(id))
+}
+
+/// Replace the conversation ID of the first segment. Short input is unchanged.
+pub fn set_conversation_id(buf: &mut [u8], id: ConversationId) -> Result<(), DecodeError> {
+    let len = buf.len();
+    let mut header = buf
+        .get_mut(..HEADER_LEN)
+        .ok_or(DecodeError::TruncatedHeader { len })?;
+    header.put_u32_le(id.get());
+    Ok(())
 }
 
 /// Read the sequence number without validating the command or payload.
-///
-/// # Panics
-/// Panics if `buf` is shorter than [`KCP_OVERHEAD`].
-pub fn get_sn(buf: &[u8]) -> SequenceNumber {
+pub fn sequence_number(buf: &[u8]) -> Result<SequenceNumber, DecodeError> {
     const SN_OFFSET: usize = 12;
-    assert!(buf.len() >= KCP_OVERHEAD);
-    SequenceNumber::from((&buf[SN_OFFSET..]).get_u32_le())
+    let header = first_header(buf)?;
+    let number = (&header[SN_OFFSET..]).get_u32_le();
+    Ok(SequenceNumber::from(number))
 }

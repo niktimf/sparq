@@ -10,18 +10,23 @@ repository.workspace = true
 edition.workspace = true
 
 [features]
-fastack-conserve = ["sparq-core/fastack-conserve"]
-log = ["sparq-core/log"]
-tokio = ["dep:tokio"]
+log = ["tracing/log"]
 
 [dependencies]
 bytes.workspace = true
-sparq-core = { path = "../core", version = "0.6.0" }
+sparq-wire = { path = "../wire", version = "0.6.0" }
 thiserror.workspace = true
 tracing.workspace = true
-tokio = { version = "1", optional = true, features = ["io-util"] }
 
 [dev-dependencies]
 rstest.workspace = true
 assert2.workspace = true
 proptest.workspace = true
+
+[[bench]]
+name = "session"
+harness = false
+
+[[bench]]
+name = "network"
+harness = false

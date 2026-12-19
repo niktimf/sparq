@@ -1,160 +1,144 @@
+use std::time::Instant;
+
 use assert2::{assert, check};
 use bytes::BytesMut;
 use rstest::rstest;
-use sparq::{ConversationId, Error, Kcp, Latency, KCP_OVERHEAD};
+use sparq::{SendError, Settings, WouldBlock};
 
-use crate::support::expect::{expect_empty, expect_message, one_packet};
-use crate::support::outbox::Outbox;
 use crate::support::payload::payload;
-use crate::support::sessions::{low_latency, stream, widen_windows};
+use crate::support::segment::{numbers, Segment, PUSH};
+use crate::support::sessions::{drain, one, session, small, stream, window};
 
-// При MTU 256 в сегмент входит 232 байта данных (docs/kcp-comparison.md).
-const MSS: usize = 232;
-
-type Constructor = fn(ConversationId, Outbox) -> Kcp<Outbox>;
-
-fn sender(new: Constructor) -> (Kcp<Outbox>, Outbox) {
-    let output = Outbox::default();
-    let mut sender = new(ConversationId::new(7), output.clone());
-    sender.set_mtu(256).unwrap();
-    widen_windows(&mut sender);
-    sender.set_settings(low_latency());
-    (sender, output)
-}
+const MSS: usize = 26;
 
 #[rstest]
-#[case::messages(Kcp::new)]
-#[case::stream(Kcp::new_stream)]
-fn a_single_write_can_fill_127_segments(#[case] new: Constructor) {
-    let (mut sut, out) = sender(new);
-    let data = payload(127 * MSS);
+#[case::below_old_limit(126, 23348)]
+#[case::old_limit(127, 23322)]
+#[case::beyond_old_limit(128, 23296)]
+#[case::full_capacity(1024, 0)]
+fn one_stream_write_accepts_every_available_segment(#[case] count: usize, #[case] free: usize) {
+    let now = Instant::now();
+    let mut sut = stream(small(1024), now);
+    let bytes = payload(count * MSS);
 
-    let accepted = sut.send(&data).unwrap();
-    sut.update(0).unwrap();
+    let result = sut.write(&bytes);
 
-    let packets = out.take();
-    let bytes: Vec<_> = packets
-        .iter()
-        .flat_map(|packet| &packet[KCP_OVERHEAD..])
-        .copied()
-        .collect();
-    check!(accepted == data.len());
-    check!(packets.len() == 127);
-    check!(bytes == data);
-}
-
-#[rstest]
-#[case::messages(Kcp::new)]
-#[case::stream(Kcp::new_stream)]
-fn a_write_requiring_128_segments_leaves_an_empty_queue_untouched(
-    #[case] new: Constructor,
-    #[values(127 * MSS + 1, 128 * MSS)] len: usize,
-) {
-    let (mut sut, out) = sender(new);
-
-    let result = sut.send(&payload(len));
-
-    assert!(let Err(Error::MessageTooLarge { len: rejected, limit }) = result);
-    check!(rejected == len);
-    check!(limit == 127 * MSS);
-    check!(sut.pending_segments() == 0);
-    sut.update(0).unwrap();
-    check!(out.is_empty());
+    check!(result == Ok(bytes.len()));
+    check!(sut.write_capacity() == free);
+    check!(sut.stats().queued.segments == count);
 }
 
 #[test]
-fn a_stream_accepts_only_the_prefix_when_the_rest_needs_128_segments() {
-    let (mut sut, out) = stream(Latency::Low);
-    sut.send(b"A").unwrap();
-    let data = payload(231 + 128 * MSS);
+fn selective_ack_releases_data_space_but_the_sequence_gap_still_blocks_sending() {
+    let now = Instant::now();
+    let send_window = window(2);
+    let mut sut = stream(
+        Settings {
+            send_window,
+            ..small(2)
+        },
+        now,
+    );
+    assert!(sut.write(&[1; 51]) == Ok(51));
+    assert!(sut.write_capacity() == 1);
+    let sent = drain(sut.flush_at(now), now);
+    assert!(numbers(&sent, PUSH) == [0, 1]);
+    assert!(sut.write_capacity() == 0);
 
-    let accepted = sut.send(&data).unwrap();
-    sut.update(0).unwrap();
+    sut.input_at(now, &Segment::ack(1, 0).encode()).unwrap();
 
-    check!(accepted == 231);
-    check!(sut.pending_segments() == 1);
-    let packet = one_packet(&out);
-    check!(&packet[KCP_OVERHEAD..] == [b"A".as_slice(), &data[..231]].concat());
+    check!(sut.write_capacity() == 26);
+    check!(sut.stats().flight_size == 2);
+    check!(sut.stats().in_flight.segments == 1);
+    check!(sut.stats().in_flight.bytes == 26);
+    assert!(sut.write(&[3; 27]) == Ok(26));
+    assert!(sut.flush_at(now).datagram().is_none());
+    sut.input_at(now, &Segment::ack(0, 0).encode()).unwrap();
+    check!(numbers(&drain(sut.flush_at(now), now), PUSH) == [2]);
+}
+
+#[test]
+fn a_blocked_stream_keeps_the_suffix_for_retry_after_an_ack() {
+    let now = Instant::now();
+    let mut sut = stream(small(2), now);
+    let mut peer = stream(small(2), now);
+    let data = payload(68);
+    let mut buffer = BytesMut::from(&data[1..]);
+    sut.write(&data[..1]).unwrap();
+
+    assert!(sut.write_buffer(&mut buffer) == Ok(51));
+    assert!(&buffer[..] == &data[52..]);
+    assert!(sut.write_buffer(&mut buffer) == Err(WouldBlock));
+    assert!(&buffer[..] == &data[52..]);
+    for packet in drain(sut.flush_at(now), now) {
+        peer.input_at(now, &packet).unwrap();
+    }
+    sut.input_at(now, &one(peer.flush_acks_at(now), now))
+        .unwrap();
+    assert!(sut.write_buffer(&mut buffer) == Ok(16));
+    check!(buffer.is_empty());
+    peer.input_at(now, &one(sut.flush_at(now), now)).unwrap();
+    let mut received = [0; 68];
+    check!(peer.read(&mut received) == Ok(68));
+    check!(received == data[..]);
+}
+
+#[test]
+fn empty_slices_succeed_even_when_the_stream_would_block() {
+    let now = Instant::now();
+    let mut sut = stream(small(1), now);
+    sut.write(&[0; MSS]).unwrap();
+
+    check!(sut.write(&[]) == Ok(0));
+    check!(sut.write_buffer(&mut BytesMut::new()) == Ok(0));
+    check!(sut.read(&mut []) == Ok(0));
+    check!(sut.write(b"x") == Err(WouldBlock));
+    check!(sut.read(&mut [0]) == Err(WouldBlock));
 }
 
 #[rstest]
-#[case::empty(0)]
-#[case::one_segment(MSS)]
-#[case::split(MSS + 1)]
-#[case::maximum(127 * MSS)]
-fn a_message_consumes_the_entire_buffer_and_arrives_once(#[case] len: usize) {
-    let (mut sut, out) = sender(Kcp::new);
-    let (mut peer, _) = sender(Kcp::new);
+#[case::capacity(2, 2 * MSS + 1)]
+#[case::first_byte_over_limit(1024, 127 * MSS + 1)]
+#[case::full_128_segments(1024, 128 * MSS)]
+fn oversized_messages_leave_the_buffer_and_previous_message_intact(
+    #[case] capacity: u16,
+    #[case] len: usize,
+) {
+    let now = Instant::now();
+    let mut sut = session(small(capacity), now);
+    sut.send_message(b"previous").unwrap();
     let data = payload(len);
     let mut buffer = BytesMut::from(data.as_slice());
 
-    let accepted = sut.send_buffer(&mut buffer).unwrap();
+    let result = sut.send_message_buffer(&mut buffer);
 
-    check!(accepted == len);
-    check!(buffer.is_empty());
-    sut.update(0).unwrap();
-    for datagram in out.take() {
-        peer.input(&datagram).unwrap();
-    }
-    expect_message(&mut peer, &data);
-    expect_empty(&mut peer);
+    check!(let Err(SendError::MessageTooLarge {..}) = result);
+    check!(buffer[..] == data[..]);
+    check!(sut.stats().queued.segments == 1);
+    let packet = one(sut.flush_at(now), now);
+    check!(&packet[24..] == b"previous");
 }
 
 #[test]
-fn a_stream_fills_the_last_segment_before_splitting_the_remaining_buffer() {
-    let (mut sut, out) = stream(Latency::Low);
-    sut.send(b"A").unwrap();
+fn an_empty_message_blocks_a_two_fragment_message_until_acknowledged() {
+    let now = Instant::now();
+    let mut sut = session(small(2), now);
+    let mut peer = session(small(2), now);
     let data = payload(2 * MSS);
     let mut buffer = BytesMut::from(data.as_slice());
+    sut.send_message(&[]).unwrap();
 
-    let accepted = sut.send_buffer(&mut buffer).unwrap();
-    sut.update(0).unwrap();
+    assert!(let Err(SendError::WouldBlock) = sut.send_message_buffer(&mut buffer));
+    check!(buffer[..] == data[..]);
+    check!(let Err(SendError::WouldBlock) = sut.send_message(&data));
+    peer.input_at(now, &one(sut.flush_at(now), now)).unwrap();
+    assert!(peer.recv_message(&mut []).unwrap() == 0);
+    sut.input_at(now, &one(peer.flush_at(now), now)).unwrap();
 
-    check!(accepted == data.len());
+    sut.send_message_buffer(&mut buffer).unwrap();
     check!(buffer.is_empty());
-    let packets = out.take();
-    assert!(let [first, second, third] = packets.as_slice());
-    check!(&first[KCP_OVERHEAD..] == [b"A".as_slice(), &data[..231]].concat());
-    check!(second[KCP_OVERHEAD..] == data[231..231 + MSS]);
-    check!(third[KCP_OVERHEAD..] == data[231 + MSS..]);
-}
-
-#[track_caller]
-fn expect_rejected_buffer(sut: &mut Kcp<Outbox>, buffer: &mut BytesMut, expected: &[u8]) {
-    let result = sut.send_buffer(buffer);
-
-    assert!(let Err(Error::MessageTooLarge { len, limit }) = result);
-    check!(len == expected.len());
-    check!(limit == 127 * MSS);
-    check!(&buffer[..] == expected);
-    check!(sut.pending_segments() == 1);
-}
-
-#[test]
-fn an_oversized_message_leaves_the_buffer_and_previous_message_intact() {
-    let (mut sut, out) = sender(Kcp::new);
-    sut.send(b"A").unwrap();
-    let data = payload(127 * MSS + 1);
-    let mut buffer = BytesMut::from(data.as_slice());
-
-    expect_rejected_buffer(&mut sut, &mut buffer, &data);
-
-    sut.update(0).unwrap();
-    check!(&one_packet(&out)[KCP_OVERHEAD..] == b"A");
-}
-
-#[test]
-fn retrying_an_oversized_stream_suffix_keeps_the_buffer_and_queued_prefix() {
-    let (mut sut, out) = stream(Latency::Low);
-    sut.send(b"A").unwrap();
-    let data = payload(231 + 127 * MSS + 1);
-    let mut buffer = BytesMut::from(data.as_slice());
-
-    let accepted = sut.send_buffer(&mut buffer).unwrap();
-    assert!(accepted == 231);
-    assert!(buffer[..] == data[231..]);
-    expect_rejected_buffer(&mut sut, &mut buffer, &data[231..]);
-
-    sut.update(0).unwrap();
-    check!(&one_packet(&out)[KCP_OVERHEAD..] == [b"A".as_slice(), &data[..231]].concat());
+    for packet in drain(sut.flush_at(now), now) {
+        peer.input_at(now, &packet).unwrap();
+    }
+    check!(*peer.recv_message_owned().unwrap() == data[..]);
 }

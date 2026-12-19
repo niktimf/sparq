@@ -1,13 +1,13 @@
 use assert2::{assert, check};
 use rstest::rstest;
 use std::num::{NonZeroU16, NonZeroU32};
-use std::time::Duration;
+use std::time::Instant;
 
-use sparq::{Error, FastResend, Kcp, Latency, Settings};
+use sparq::{AckPolicy, FastResend, Latency, MessageSession, ReceiveError, Settings};
 
-use crate::support::expect::{expect_empty, expect_message, one_packet};
-use crate::support::outbox::Outbox;
-use crate::support::sessions::{low_latency, session};
+use crate::support::expect::{expect_empty, expect_message};
+
+use crate::support::sessions::{drain, low_latency, ms, one, session};
 
 const COUNT: usize = 1_000;
 
@@ -19,82 +19,77 @@ enum Mode {
 
 struct Link {
     direction: &'static str,
-    output: Outbox,
     transmitted: usize,
     received: Vec<Vec<u8>>,
 }
 
 impl Link {
-    fn new(direction: &'static str, output: Outbox) -> Self {
+    fn new(direction: &'static str) -> Self {
         Self {
             direction,
-            output,
             transmitted: 0,
             received: Vec::new(),
         }
     }
 
-    fn deliver(&mut self, receiver: &mut Kcp<Outbox>, now: u32, lose_every: usize) {
-        for packet in self.output.take() {
+    fn deliver(
+        &mut self,
+        packets: Vec<Vec<u8>>,
+        receiver: &mut MessageSession,
+        now: Instant,
+        lose_every: usize,
+    ) {
+        for packet in packets {
             self.transmitted += 1;
             if !self.transmitted.is_multiple_of(lose_every) {
-                receiver.input(&packet).unwrap_or_else(|error| {
-                    panic!("{now} ms: {} rejected packet: {error}", self.direction)
+                receiver.input_at(now, &packet).unwrap_or_else(|error| {
+                    panic!("{now:?} {} rejected packet: {error}", self.direction)
                 });
             }
         }
         let mut buffer = [0; 8];
         for _ in self.received.len()..=COUNT {
-            match receiver.recv(&mut buffer) {
+            match receiver.recv_message(&mut buffer) {
                 Ok(n) => self.received.push(buffer[..n].to_vec()),
-                Err(Error::NoMessage) => return,
-                Err(error) => panic!("{now} ms: {} expected message: {error}", self.direction),
+                Err(ReceiveError::NoMessage) => return,
+                Err(error) => panic!("{now:?} {} expected message: {error}", self.direction),
             }
         }
         panic!(
-            "{now} ms: {} received more than {COUNT} messages",
+            "{now:?} {} received more than {COUNT} messages",
             self.direction
         );
     }
 }
 
-fn retry(alice: &mut Kcp<Outbox>, to_bob: &Outbox, mut now: u32) -> u32 {
-    for _ in 0..100 {
-        now = now.wrapping_add(alice.update_delay(now));
-        alice.update(now).unwrap();
-        if !to_bob.is_empty() {
-            return now;
-        }
-    }
-    panic!("{now} ms: Alice -> Bob expected a retransmission");
+fn pending(peer: &MessageSession) -> usize {
+    let stats = peer.stats();
+    stats.queued.segments + stats.in_flight.segments
 }
 
-fn configure(alice: &mut Kcp<Outbox>, bob: &mut Kcp<Outbox>, mode: Mode) {
-    for peer in [&mut *alice, &mut *bob] {
-        peer.set_send_window(NonZeroU16::new(128).unwrap());
-        peer.set_receive_window(128);
-        let interval = Duration::from_millis(10);
-        let settings = match mode {
-            Mode::Default => Settings {
-                interval,
-                ..Settings::default()
+fn settings(mode: &Mode) -> Settings {
+    const WINDOW: NonZeroU16 = NonZeroU16::new(128).unwrap();
+    const THRESHOLD: NonZeroU32 = NonZeroU32::new(2).unwrap();
+    let interval = ms(10);
+    let base = match mode {
+        Mode::Default => Settings::default(),
+        Mode::Normal => Settings {
+            latency: Latency::Normal,
+            ..low_latency()
+        },
+        Mode::Fast => Settings {
+            fast_resend: FastResend::After {
+                threshold: THRESHOLD,
+                policy: AckPolicy::BySendTime,
             },
-            Mode::Normal => Settings {
-                latency: Latency::Normal,
-                interval,
-                ..low_latency()
-            },
-            Mode::Fast => Settings {
-                interval,
-                fast_resend: FastResend::After(NonZeroU32::new(2).unwrap()),
-                ..low_latency()
-            },
-        };
-        peer.set_settings(settings);
-    }
-    if let Mode::Fast = mode {
-        alice.set_minimum_timeout(Duration::from_millis(10));
-        bob.set_fast_resend(FastResend::After(NonZeroU32::MIN));
+            minimum_timeout: Some(interval),
+            ..low_latency()
+        },
+    };
+    Settings {
+        interval,
+        send_window: WINDOW,
+        ..base
     }
 }
 
@@ -107,32 +102,28 @@ fn messages(prefix: &[u8; 4]) -> Vec<Vec<u8>> {
 
 #[test]
 fn only_bob_receives_ping_and_only_alice_receives_pong() {
-    let (mut alice, to_bob) = session();
-    let (mut bob, to_alice) = session();
-    alice.update(0).unwrap();
-    bob.update(0).unwrap();
-
-    alice.send(b"ping").unwrap();
-    alice.flush().unwrap();
+    let now = Instant::now();
+    let mut alice = session(Settings::default(), now);
+    let mut bob = session(Settings::default(), now);
+    alice.send_message(b"ping").unwrap();
+    let request = one(alice.flush_at(now), now);
     expect_empty(&mut alice);
     expect_empty(&mut bob);
-    assert!(alice.pending_segments() == 1);
+    assert!(pending(&alice) == 1);
 
-    bob.input(&one_packet(&to_bob)).unwrap();
+    bob.input_at(now, &request).unwrap();
     expect_message(&mut bob, b"ping");
     expect_empty(&mut bob);
     expect_empty(&mut alice);
 
-    bob.send(b"pong").unwrap();
-    bob.flush().unwrap();
-    assert!(bob.pending_segments() == 1);
-    alice.input(&one_packet(&to_alice)).unwrap();
+    bob.send_message(b"pong").unwrap();
+    let reply = one(bob.flush_at(now), now);
+    assert!(pending(&bob) == 1);
+    alice.input_at(now, &reply).unwrap();
     expect_message(&mut alice, b"pong");
-
-    alice.flush().unwrap();
-    bob.input(&one_packet(&to_bob)).unwrap();
-    check!(alice.pending_segments() == 0);
-    check!(bob.pending_segments() == 0);
+    bob.input_at(now, &one(alice.flush_at(now), now)).unwrap();
+    check!(pending(&alice) == 0);
+    check!(pending(&bob) == 0);
     expect_empty(&mut alice);
     expect_empty(&mut bob);
 }
@@ -142,71 +133,54 @@ fn only_bob_receives_ping_and_only_alice_receives_pong() {
 #[case::signed_boundary((1 << 31) - 100)]
 #[case::clock_wrap(u32::MAX - 99)]
 fn losing_the_request_and_then_its_ack_still_delivers_one_copy(#[case] start: u32) {
-    let (mut alice, to_bob) = session();
-    let (mut bob, to_alice) = session();
-    alice.update(start).unwrap();
-    bob.update(start).unwrap();
-    alice.send(b"ping").unwrap();
-    alice.flush().unwrap();
-
-    drop(one_packet(&to_bob));
+    let origin = Instant::now();
+    let mut alice = session(low_latency(), origin);
+    let mut bob = session(low_latency(), origin);
+    let now = origin + ms(start.into());
+    alice.send_message(b"ping").unwrap();
+    drop(one(alice.flush_at(now), now));
     expect_empty(&mut bob);
-    let first_retry = retry(&mut alice, &to_bob, start);
-    bob.update(first_retry).unwrap();
-    bob.input(&one_packet(&to_bob)).unwrap();
+
+    let now = now + ms(200);
+    bob.input_at(now, &one(alice.update_at(now), now)).unwrap();
     expect_message(&mut bob, b"ping");
-    bob.flush().unwrap();
+    drop(one(bob.flush_at(now), now));
+    check!(pending(&alice) == 1);
 
-    drop(one_packet(&to_alice));
-    assert!(alice.pending_segments() == 1);
-    let second_retry = retry(&mut alice, &to_bob, first_retry);
-    bob.update(second_retry).unwrap();
-    bob.input(&one_packet(&to_bob)).unwrap();
+    let now = now + ms(300);
+    bob.input_at(now, &one(alice.update_at(now), now)).unwrap();
     expect_empty(&mut bob);
-    bob.flush().unwrap();
-    alice.input(&one_packet(&to_alice)).unwrap();
-
-    check!(alice.pending_segments() == 0);
-    check!(bob.pending_segments() == 0);
-    alice.update(second_retry.wrapping_add(2_000)).unwrap();
-    check!(to_bob.take().is_empty());
+    alice.input_at(now, &one(bob.flush_at(now), now)).unwrap();
+    check!(pending(&alice) == 0);
+    check!(pending(&bob) == 0);
+    check!(alice.update_at(now + ms(2000)).datagram().is_none());
     expect_empty(&mut alice);
 }
 
 #[test]
 fn a_duplicated_second_packet_waits_for_the_first_and_is_delivered_once() {
-    let (mut alice, to_bob) = session();
-    let (mut bob, to_alice) = session();
-    alice.set_settings(Settings {
-        latency: Latency::Normal,
-        ..low_latency()
-    });
-    alice.update(0).unwrap();
-    bob.update(0).unwrap();
-    alice.send(b"first").unwrap();
-    alice.flush().unwrap();
-    alice.send(b"second").unwrap();
-    alice.flush().unwrap();
-    let packets = to_bob.take();
-    assert!(let [first, second] = packets.as_slice());
+    let now = Instant::now();
+    let mut alice = session(low_latency(), now);
+    let mut bob = session(low_latency(), now);
+    alice.send_message(b"first").unwrap();
+    let first = one(alice.flush_at(now), now);
+    alice.send_message(b"second").unwrap();
+    let second = one(alice.flush_at(now), now);
 
-    bob.input(second).unwrap();
-    bob.input(second).unwrap();
+    bob.input_at(now, &second).unwrap();
+    bob.input_at(now, &second).unwrap();
     expect_empty(&mut bob);
-    bob.input(first).unwrap();
+    bob.input_at(now, &first).unwrap();
 
     expect_message(&mut bob, b"first");
     expect_message(&mut bob, b"second");
     expect_empty(&mut bob);
-
-    alice.send(b"third").unwrap();
-    alice.flush().unwrap();
-    bob.input(&one_packet(&to_bob)).unwrap();
+    alice.send_message(b"third").unwrap();
+    bob.input_at(now, &one(alice.flush_at(now), now)).unwrap();
     expect_message(&mut bob, b"third");
     expect_empty(&mut bob);
-    bob.flush().unwrap();
-    alice.input(&one_packet(&to_alice)).unwrap();
-    assert!(alice.pending_segments() == 0);
+    alice.input_at(now, &one(bob.flush_at(now), now)).unwrap();
+    check!(pending(&alice) == 0);
 }
 
 #[rstest]
@@ -220,27 +194,28 @@ fn both_peers_receive_a_thousand_messages_in_order_despite_loss(
     #[case] mode: Mode,
     #[case] lose_every: usize,
 ) {
-    let (mut alice, to_bob) = session();
-    let (mut bob, to_alice) = session();
-    configure(&mut alice, &mut bob, mode);
+    let origin = Instant::now();
+    let mut alice = session(settings(&mode), origin);
+    let mut bob = session(settings(&mode), origin);
     let requests = messages(b"ping");
     let replies = messages(b"pong");
-    let mut forward = Link::new("Alice -> Bob", to_bob);
-    let mut backward = Link::new("Bob -> Alice", to_alice);
+    let mut forward = Link::new("Alice -> Bob");
+    let mut backward = Link::new("Bob -> Alice");
 
     for request in &requests {
-        alice.send(request).unwrap();
+        alice.send_message(request).unwrap();
     }
-    for now in (0..120_000).step_by(10) {
-        alice.update(now).unwrap();
-        bob.update(now).unwrap();
+    for tick in (0..120_000).step_by(10) {
+        let now = origin + ms(tick);
+        let to_bob = drain(alice.update_at(now), now);
+        let to_alice = drain(bob.update_at(now), now);
         let before = forward.received.len();
-        forward.deliver(&mut bob, now, lose_every);
-        backward.deliver(&mut alice, now, lose_every);
+        forward.deliver(to_bob, &mut bob, now, lose_every);
+        backward.deliver(to_alice, &mut alice, now, lose_every);
         for reply in &replies[before..forward.received.len()] {
-            bob.send(reply).unwrap();
+            bob.send_message(reply).unwrap();
         }
-        if alice.pending_segments() == 0 && bob.pending_segments() == 0 {
+        if pending(&alice) == 0 && pending(&bob) == 0 {
             break;
         }
     }
@@ -249,8 +224,8 @@ fn both_peers_receive_a_thousand_messages_in_order_despite_loss(
     check!(backward.received == replies);
     check!(forward.transmitted >= lose_every);
     check!(backward.transmitted >= lose_every);
-    check!(alice.pending_segments() == 0);
-    check!(bob.pending_segments() == 0);
+    check!(pending(&alice) == 0);
+    check!(pending(&bob) == 0);
     expect_empty(&mut alice);
     expect_empty(&mut bob);
 }

@@ -1,0 +1,26 @@
+# Loaded only for library targets. Tests and benchmarks own their clocks.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "pass the current instant into the session" },
+    { path = "std::time::Instant::elapsed", reason = "use the instant supplied by the caller" },
+    { path = "std::time::SystemTime::now", reason = "use monotonic time supplied by the caller" },
+    { path = "std::time::SystemTime::elapsed", reason = "use monotonic time supplied by the caller" },
+    "std::thread::sleep",
+    "std::io::stdin",
+    "std::io::stdout",
+    "std::io::stderr",
+    "std::io::Read::read",
+    "std::io::Write::write",
+    "std::io::Write::write_all",
+    "std::fs::read",
+    "std::fs::read_to_string",
+    "std::fs::write",
+]
+
+disallowed-types = [
+    "std::fs::File",
+    "std::fs::OpenOptions",
+    "std::net::TcpStream",
+    "std::net::TcpListener",
+    "std::net::UdpSocket",
+    "std::process::Command",
+]
