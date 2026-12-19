@@ -153,7 +153,8 @@ impl<Output> Kcp<Output> {
     }
 
     /// Sets the time between flushes, clamped to 10 ms..=5 s with
-    /// millisecond precision (default 100 ms).
+    /// millisecond precision (default 100 ms). The next flush comes no
+    /// later than one new interval after the last update.
     pub fn set_interval(&mut self, interval: Duration) {
         self.session.set_interval(interval);
     }

@@ -83,7 +83,8 @@ impl Session {
     }
 
     /// Set the time between flushes, clamped to 10 ms..=5 s with
-    /// millisecond precision.
+    /// millisecond precision. The next flush comes no later than one new
+    /// interval after the last update.
     pub fn set_interval(&mut self, interval: Duration) {
         self.clock.set_interval(interval);
     }

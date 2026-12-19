@@ -82,6 +82,28 @@ fn the_interval_from_settings_schedules_the_next_update() {
     check!(wait == 40);
 }
 
+#[rstest]
+#[case::shortened(Duration::from_secs(5), Duration::from_millis(10))]
+#[case::lengthened(Duration::from_millis(10), Duration::from_secs(5))]
+fn the_flush_after_an_interval_change_waits_for_the_shorter_interval(
+    #[case] scheduled_with: Duration,
+    #[case] changed_to: Duration,
+) {
+    let mut sut = Session::new(ConversationId::new(1));
+    sut.set_settings(Settings {
+        interval: scheduled_with,
+        ..low_latency()
+    });
+    // The first update schedules the next flush one interval later.
+    let _ = sut.update(0).unwrap();
+    sut.send(b"A").unwrap();
+    sut.set_interval(changed_to);
+
+    let packets = drain(sut.update(10).unwrap());
+
+    assert!(let [_] = packets.as_slice());
+}
+
 #[test]
 fn the_default_session_preserves_message_boundaries_in_conversation_zero() {
     let mut sut = Session::default();

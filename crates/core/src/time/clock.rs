@@ -43,6 +43,7 @@ enum Anchor {
         last: Reading,
         now: Moment,
         base: Timestamp,
+        /// At most one interval after `now`.
         next_flush: Moment,
     },
 }
@@ -98,9 +99,18 @@ impl Clock {
         self.interval
     }
 
-    /// Clamp the flush interval to 10 ms..=5 s in whole milliseconds.
+    /// Clamp the flush interval to 10 ms..=5 s in whole milliseconds. A
+    /// flush scheduled later than one new interval after the last update
+    /// moves up to that time.
     pub(crate) fn set_interval(&mut self, interval: Duration) {
         self.interval = whole_millis(interval).clamp(Self::MIN_INTERVAL, Self::MAX_INTERVAL);
+        if let Anchor::Running {
+            now, next_flush, ..
+        } = &mut self.anchor
+        {
+            let latest = now.after(self.interval);
+            *next_flush = latest.min(*next_flush);
+        }
     }
 
     pub(crate) fn is_started(&self) -> bool {
@@ -123,8 +133,7 @@ impl Clock {
             Anchor::BeforeFirstUpdate => at,
             Anchor::Running { next_flush, .. } => next_flush,
         };
-        let left = at.until(deadline)?;
-        Some(left.min(self.interval))
+        at.until(deadline)
     }
 
     pub(crate) fn advance(&mut self, reading: Reading) -> Tick {
