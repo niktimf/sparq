@@ -30,12 +30,18 @@ pub(crate) fn session() -> (Kcp<Outbox>, Outbox) {
 
 pub(crate) fn stream(latency: Latency) -> (Kcp<Outbox>, Outbox) {
     let output = Outbox::default();
-    let mut peer = Kcp::new_stream(ConversationId::new(7), output.clone());
+    (stream_to(output.clone(), latency), output)
+}
+
+/// Stream session with an MTU of 256 bytes, wide windows and the low
+/// latency settings except for `latency`.
+pub(crate) fn stream_to<O>(output: O, latency: Latency) -> Kcp<O> {
+    let mut peer = Kcp::new_stream(ConversationId::new(7), output);
     peer.set_mtu(256).unwrap();
     widen_windows(&mut peer);
     peer.set_settings(Settings {
         latency,
         ..low_latency()
     });
-    (peer, output)
+    peer
 }

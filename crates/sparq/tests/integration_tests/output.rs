@@ -94,13 +94,17 @@ fn two_batches_of_acks() -> (Kcp<Outbox>, Outbox) {
     let (mut sut, out) = stream(Latency::Low);
     sut.set_mtu(3 * KCP_OVERHEAD).unwrap();
     sut.update(0).unwrap();
+    receive_six_pushes_after_a_gap(&mut sut);
+    (sut, out)
+}
+
+fn receive_six_pushes_after_a_gap<O>(sut: &mut Kcp<O>) {
     // Пропуск сегмента 0 сохраняет окно и номер следующего ожидаемого
     // сегмента.
     for sequence_number in 1..=6 {
         sut.input(&Segment::push(sequence_number, b"A").encode())
             .unwrap();
     }
-    (sut, out)
 }
 
 fn ack_batch(numbers: [u32; 3]) -> Vec<u8> {
@@ -232,13 +236,14 @@ mod asynchronous {
 
     use assert2::assert;
     use rstest::rstest;
-    use sparq::{get_sn, ConversationId, Error, Kcp, Latency, KCP_OVERHEAD};
+    use sparq::{get_sn, AsyncOutput, ConversationId, Error, Kcp, Latency, KCP_OVERHEAD};
     use tokio::io::{duplex, AsyncReadExt};
 
-    use super::{ack_batch, two_batches_of_acks};
+    use super::{ack_batch, receive_six_pushes_after_a_gap};
     use crate::support::expect::{expect_message, one_packet};
+    use crate::support::outbox::Outbox;
     use crate::support::segment::{Segment, PUSH};
-    use crate::support::sessions::{low_latency, session, stream, widen_windows};
+    use crate::support::sessions::{low_latency, session, stream_to, widen_windows};
 
     #[track_caller]
     fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -248,15 +253,28 @@ mod asynchronous {
         result
     }
 
+    fn stream(latency: Latency) -> (Kcp<AsyncOutput<Outbox>>, Outbox) {
+        let output = Outbox::default();
+        (stream_to(AsyncOutput(output.clone()), latency), output)
+    }
+
+    fn two_batches_of_acks() -> (Kcp<AsyncOutput<Outbox>>, Outbox) {
+        let (mut sut, out) = stream(Latency::Low);
+        sut.set_mtu(3 * KCP_OVERHEAD).unwrap();
+        ready(sut.update(0)).unwrap();
+        receive_six_pushes_after_a_gap(&mut sut);
+        (sut, out)
+    }
+
     #[test]
     fn the_last_full_ack_batch_survives_an_early_update_until_a_full_flush() {
         let (mut sut, out) = two_batches_of_acks();
 
-        ready(sut.async_flush_ack()).unwrap();
+        ready(sut.flush_ack()).unwrap();
         assert!(out.take() == [ack_batch([1, 2, 3])]);
-        ready(sut.async_update(19)).unwrap();
+        ready(sut.update(19)).unwrap();
         assert!(out.is_empty());
-        ready(sut.async_flush()).unwrap();
+        ready(sut.flush()).unwrap();
 
         assert!(out.take() == [ack_batch([4, 5, 6])]);
     }
@@ -265,7 +283,7 @@ mod asynchronous {
     fn cancelling_the_second_write_repeats_it_and_leaves_the_third_to_its_timer() {
         // В канал входят первая датаграмма и половина второй.
         let (writer, mut reader) = duplex(75);
-        let mut sut = Kcp::new(ConversationId::new(7), writer);
+        let mut sut = Kcp::new(ConversationId::new(7), AsyncOutput(writer));
         sut.set_settings(low_latency());
         widen_windows(&mut sut);
         sut.set_mtu(50).unwrap();
@@ -278,7 +296,7 @@ mod asynchronous {
         let fourth = Segment::push(3, b"D").encode();
 
         {
-            let update = pin!(sut.async_update(0));
+            let update = pin!(sut.update(0));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(let Poll::Pending = update.poll(&mut cx));
         }
@@ -286,7 +304,7 @@ mod asynchronous {
         ready(reader.read_exact(&mut bytes)).unwrap();
         assert!(bytes == [first.as_slice(), &second[..25]].concat());
 
-        ready(sut.async_flush()).unwrap();
+        ready(sut.flush()).unwrap();
         ready(reader.read_exact(&mut bytes)).unwrap();
         assert!(bytes == [second, fourth].concat());
 
@@ -294,7 +312,7 @@ mod asynchronous {
             sut.input(&Segment::ack(sequence_number, 0).encode())
                 .unwrap();
         }
-        ready(sut.async_update(200)).unwrap();
+        ready(sut.update(200)).unwrap();
         drop(sut);
         let mut retry = Vec::new();
         ready(reader.read_to_end(&mut retry)).unwrap();
@@ -306,11 +324,11 @@ mod asynchronous {
     fn a_closed_output_reports_the_original_write_error() {
         let (writer, reader) = duplex(256);
         drop(reader);
-        let mut sut = Kcp::new(ConversationId::new(7), writer);
+        let mut sut = Kcp::new(ConversationId::new(7), AsyncOutput(writer));
         sut.set_settings(low_latency());
         sut.send(b"A").unwrap();
 
-        let result = ready(sut.async_update(0));
+        let result = ready(sut.update(0));
 
         assert!(let Err(Error::IoError(error)) = result);
         assert!(error.kind() == ErrorKind::BrokenPipe);
@@ -319,14 +337,14 @@ mod asynchronous {
     #[test]
     fn a_blocked_write_resumes_after_the_header_without_repeating_it() {
         let (writer, mut reader) = duplex(KCP_OVERHEAD);
-        let mut sut = Kcp::new(ConversationId::new(7), writer);
+        let mut sut = Kcp::new(ConversationId::new(7), AsyncOutput(writer));
         sut.set_settings(low_latency());
         sut.send(b"ping").unwrap();
         let mut packet = vec![0; KCP_OVERHEAD];
         let mut cx = Context::from_waker(Waker::noop());
 
         {
-            let mut update = pin!(sut.async_update(0));
+            let mut update = pin!(sut.update(0));
             assert!(let Poll::Pending = update.as_mut().poll(&mut cx));
             ready(reader.read_exact(&mut packet)).unwrap();
             assert!(let Poll::Ready(Ok(())) = update.poll(&mut cx));
@@ -347,12 +365,12 @@ mod asynchronous {
         let (mut alice, to_bob) = stream(latency);
         let (mut bob, to_alice) = stream(latency);
         alice.send(b"A").unwrap();
-        ready(alice.async_update(0)).unwrap();
+        ready(alice.update(0)).unwrap();
         bob.input(&one_packet(&to_bob)).unwrap();
-        ready(bob.async_update(0)).unwrap();
+        ready(bob.update(0)).unwrap();
         let ack = one_packet(&to_alice);
         for now in (20..=20_000).step_by(20) {
-            ready(alice.async_update(now)).unwrap();
+            ready(alice.update(now)).unwrap();
         }
         drop(to_bob.take());
         alice.input(&ack).unwrap();
@@ -362,7 +380,7 @@ mod asynchronous {
         let sent: Vec<_> = (20_020..=150_000)
             .step_by(20)
             .flat_map(|now| {
-                ready(alice.async_update(now)).unwrap();
+                ready(alice.update(now)).unwrap();
                 to_bob.take().into_iter().map(move |packet| {
                     (
                         now,

@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use sparq_core::{ConversationId, FastResend, Flush, Session, Settings};
-#[cfg(feature = "tokio")]
-use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+#[cfg(feature = "tokio")]
+pub use self::asynchronous::AsyncOutput;
 use crate::{Error, KcpResult};
 
 // Trace every write attempt, including retries after short writes.
@@ -287,36 +287,59 @@ impl<Output: Write> Kcp<Output> {
 }
 
 #[cfg(feature = "tokio")]
-impl<Output: AsyncWrite + Unpin> Kcp<Output> {
-    /// Packs pending ACKs, writing a datagram only when another ACK
-    /// would exceed the MTU. The last batch stays buffered until a flush.
-    pub async fn async_flush_ack(&mut self) -> KcpResult<()> {
-        Self::async_write_datagrams(&mut self.output, self.session.flush_ack()?).await
-    }
+mod asynchronous {
+    use std::time::Instant;
 
-    /// Writes pending ACKs, window probes and data.
-    pub async fn async_flush(&mut self) -> KcpResult<()> {
-        Self::async_write_datagrams(&mut self.output, self.session.flush()?).await
-    }
+    use sparq_core::Flush;
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-    /// Updates the clock in milliseconds and flushes if due.
-    /// Call every 10 to 100 ms or use [`Self::update_delay`] to schedule
-    /// updates.
-    pub async fn async_update(&mut self, current: u32) -> KcpResult<()> {
-        Self::async_write_datagrams(&mut self.output, self.session.update(current)?).await
-    }
+    use super::Kcp;
+    use crate::KcpResult;
 
-    /// Updates the clock from a monotonic `now` and flushes if due.
-    /// Use [`Self::next_update_at`] to schedule updates.
-    pub async fn async_update_at(&mut self, now: Instant) -> KcpResult<()> {
-        Self::async_write_datagrams(&mut self.output, self.session.update_at(now)?).await
-    }
+    /// Output that writes datagrams through Tokio's [`AsyncWrite`].
+    ///
+    /// The flush methods of `Kcp<AsyncOutput<W>>` are `async` and have
+    /// the same names as the methods of a [`Kcp`] with a blocking
+    /// [`std::io::Write`] output.
+    #[derive(Debug, Default)]
+    pub struct AsyncOutput<W>(pub W);
 
-    async fn async_write_datagrams(output: &mut Output, mut flush: Flush<'_>) -> KcpResult<()> {
-        while let Some(datagram) = flush.datagram() {
-            output.write_all(datagram).await?;
-            flush.advance()?;
+    impl<W: AsyncWrite + Unpin> Kcp<AsyncOutput<W>> {
+        /// Packs pending ACKs, writing a datagram only when another ACK
+        /// would exceed the MTU. The last batch stays buffered until a
+        /// flush.
+        pub async fn flush_ack(&mut self) -> KcpResult<()> {
+            let flush = self.session.flush_ack()?;
+            Self::write_datagrams(&mut self.output.0, flush).await
         }
-        Ok(())
+
+        /// Writes pending ACKs, window probes and data.
+        pub async fn flush(&mut self) -> KcpResult<()> {
+            let flush = self.session.flush()?;
+            Self::write_datagrams(&mut self.output.0, flush).await
+        }
+
+        /// Updates the clock in milliseconds and flushes if due.
+        /// Call every 10 to 100 ms or use [`Self::update_delay`] to
+        /// schedule updates.
+        pub async fn update(&mut self, current: u32) -> KcpResult<()> {
+            let flush = self.session.update(current)?;
+            Self::write_datagrams(&mut self.output.0, flush).await
+        }
+
+        /// Updates the clock from a monotonic `now` and flushes if due.
+        /// Use [`Self::next_update_at`] to schedule updates.
+        pub async fn update_at(&mut self, now: Instant) -> KcpResult<()> {
+            let flush = self.session.update_at(now)?;
+            Self::write_datagrams(&mut self.output.0, flush).await
+        }
+
+        async fn write_datagrams(output: &mut W, mut flush: Flush<'_>) -> KcpResult<()> {
+            while let Some(datagram) = flush.datagram() {
+                output.write_all(datagram).await?;
+                flush.advance()?;
+            }
+            Ok(())
+        }
     }
 }

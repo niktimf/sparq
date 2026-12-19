@@ -120,7 +120,10 @@ sparq = { git = "https://github.com/niktimf/sparq", features = ["fastack-conserv
 
 - `fastack-conserve` учитывает при быстром повторе только подтверждения
   сегментов, отправленных не раньше повторяемого сегмента.
-- `tokio` добавляет асинхронную запись через `AsyncWrite`.
+- `tokio` добавляет тип `AsyncOutput`. Сессия `Kcp<AsyncOutput<W>>`
+  пишет датаграммы в Tokio `AsyncWrite`. Её методы `flush`, `flush_ack`,
+  `update` и `update_at` асинхронные и называются так же, как у сессии
+  с `Write`.
 - `log` включает фичу `log` у `tracing`: пока в приложении не установлен
   subscriber `tracing`, события sparq уходят в `log`.
 
