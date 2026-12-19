@@ -13,10 +13,10 @@ use crate::{Error, KcpResult, SequenceNumber, Timestamp};
 
 /// Position of a segment in the in-flight list of [`Sender`].
 ///
-/// A position is valid only until the list changes: an ACK removes a
-/// segment and shifts the later ones. One flush uses its positions while
-/// it holds the session, and `Datagram::retain_pending` copies the packet
-/// at a position before the next input or flush.
+/// A position is valid only until the list changes: the ACK of the
+/// oldest segment drops it and shifts the later ones. One flush uses its
+/// positions while it holds the session, and `Datagram::retain_pending`
+/// copies the packet at a position before the next input or flush.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InFlightIndex(usize);
 
@@ -29,12 +29,41 @@ impl InFlightIndex {
     }
 }
 
+/// Place of one number in the flight.
+enum Slot {
+    /// A segment without an ACK.
+    Waiting(OutgoingSegment),
+    /// The ACK came before the ACK of an earlier segment. The place stays
+    /// until then, so an ACK finds its segment by the distance from the
+    /// oldest one.
+    Acknowledged,
+}
+
+impl Slot {
+    fn waiting(&self) -> Option<&OutgoingSegment> {
+        match self {
+            Self::Waiting(segment) => Some(segment),
+            Self::Acknowledged => None,
+        }
+    }
+
+    fn waiting_mut(&mut self) -> Option<&mut OutgoingSegment> {
+        match self {
+            Self::Waiting(segment) => Some(segment),
+            Self::Acknowledged => None,
+        }
+    }
+}
+
 /// Queues outgoing data and tracks segments until the peer acknowledges
 /// them.
 pub(crate) struct Sender {
     queue: VecDeque<Fragment>,
-    /// Numbered segments without an ACK, in the order of their numbers.
-    in_flight: VecDeque<OutgoingSegment>,
+    /// One slot for each number from the oldest unacknowledged one up to
+    /// `next`, in order. The first slot always holds a segment.
+    in_flight: VecDeque<Slot>,
+    /// Slots of `in_flight` that hold a segment.
+    outstanding: usize,
     /// Number for the next segment taken from `queue`.
     next: SequenceNumber,
 }
@@ -44,6 +73,7 @@ impl fmt::Debug for Sender {
         f.debug_struct("Sender")
             .field("queue.len", &self.queue.len())
             .field("in_flight.len", &self.in_flight.len())
+            .field("outstanding", &self.outstanding)
             .field("next", &self.next)
             .finish()
     }
@@ -57,19 +87,21 @@ impl Sender {
         Self {
             queue: VecDeque::new(),
             in_flight: VecDeque::new(),
+            outstanding: 0,
             next,
         }
     }
 
     /// Queued and unacknowledged segments.
     pub(crate) fn waiting(&self) -> usize {
-        self.queue.len() + self.in_flight.len()
+        self.queue.len() + self.outstanding
     }
 
     /// The oldest number the peer has not acknowledged cumulatively.
     pub(crate) fn unacknowledged(&self) -> SequenceNumber {
         self.in_flight
             .front()
+            .and_then(Slot::waiting)
             .map_or(self.next, OutgoingSegment::sequence_number)
     }
 
@@ -80,24 +112,24 @@ impl Sender {
         // `admit` numbers segments only up to a u16 window past the oldest
         // unacknowledged one, and that one never moves back, so the size
         // fits in u16.
-        let size = self.next.distance_from(self.unacknowledged());
-        u16::try_from(size).unwrap_or(u16::MAX)
+        u16::try_from(self.in_flight.len()).unwrap_or(u16::MAX)
     }
 
     pub(crate) fn get(&self, index: InFlightIndex) -> Option<&OutgoingSegment> {
-        self.in_flight.get(index.0)
+        self.in_flight.get(index.0).and_then(Slot::waiting)
     }
 
     pub(crate) fn get_mut(&mut self, index: InFlightIndex) -> Option<&mut OutgoingSegment> {
-        self.in_flight.get_mut(index.0)
+        self.in_flight.get_mut(index.0).and_then(Slot::waiting_mut)
     }
 
+    /// The packet of the segment at `index`, empty if none waits there.
     pub(crate) fn packet(&self, index: InFlightIndex) -> &[u8] {
-        self.in_flight[index.0].packet()
+        self.get(index).map_or(&[], OutgoingSegment::packet)
     }
 
     pub(crate) fn segments(&self) -> impl Iterator<Item = &OutgoingSegment> {
-        self.in_flight.iter()
+        self.in_flight.iter().filter_map(Slot::waiting)
     }
 
     /// Segments in flight from `start` on, with their positions.
@@ -109,7 +141,7 @@ impl Sender {
             .iter_mut()
             .enumerate()
             .skip(start.0)
-            .map(|(index, segment)| (InFlightIndex(index), segment))
+            .filter_map(|(index, slot)| Some((InFlightIndex(index), slot.waiting_mut()?)))
     }
 
     /// Split `data` into segments of at most `mss` bytes and return the
@@ -143,33 +175,42 @@ impl Sender {
 
     /// Number queued segments while the flight size stays below `window`.
     pub(crate) fn admit(&mut self, window: u16) {
-        let waiting = u16::try_from(self.queue.len()).unwrap_or(u16::MAX);
-        let count = window.saturating_sub(self.flight_size()).min(waiting);
-        let first = self.next;
-        let numbers = (0..count).map(|offset| first.advance(offset));
-        let admitted = self
-            .queue
-            .drain(..usize::from(count))
-            .zip(numbers)
-            .map(|(queued, sequence_number)| OutgoingSegment::new(sequence_number, queued));
-        self.in_flight.extend(admitted);
-        self.next = first.advance(count);
+        let room = window.saturating_sub(self.flight_size());
+        for _ in 0..room {
+            let Some(queued) = self.queue.pop_front() else {
+                return;
+            };
+            let segment = OutgoingSegment::new(self.next, queued);
+            self.in_flight.push_back(Slot::Waiting(segment));
+            self.outstanding += 1;
+            self.next = self.next.next();
+        }
     }
 
     /// Drop segments before `next_expected`, which the peer has received.
     pub(crate) fn acknowledge_through(&mut self, next_expected: SequenceNumber) {
-        let received = self.count_before(next_expected);
-        self.in_flight.drain(..received);
+        if !next_expected.is_after(self.unacknowledged()) {
+            return;
+        }
+        // A number past the last one in flight acknowledges them all.
+        let all = self.in_flight.len();
+        let received = self.position(next_expected).unwrap_or(all);
+        for _ in 0..received {
+            if let Some(Slot::Waiting(_)) = self.in_flight.pop_front() {
+                self.outstanding -= 1;
+            }
+        }
+        self.trim();
     }
 
     pub(crate) fn acknowledge(&mut self, sequence_number: SequenceNumber) {
-        let index = self.count_before(sequence_number);
-        if self
-            .in_flight
-            .get(index)
-            .is_some_and(|segment| segment.sequence_number() == sequence_number)
-        {
-            self.in_flight.remove(index);
+        let Some(index) = self.position(sequence_number) else {
+            return;
+        };
+        if let Some(slot @ Slot::Waiting(_)) = self.in_flight.get_mut(index) {
+            *slot = Slot::Acknowledged;
+            self.outstanding -= 1;
+            self.trim();
         }
     }
 
@@ -179,11 +220,14 @@ impl Sender {
         sequence_number: SequenceNumber,
         timestamp: Timestamp,
     ) {
-        if !self.is_in_flight(sequence_number) {
+        let Some(earlier) = self.position(sequence_number) else {
             return;
-        }
-        let earlier = self.count_before(sequence_number);
-        for segment in self.in_flight.range_mut(..earlier) {
+        };
+        let waiting = self
+            .in_flight
+            .range_mut(..earlier)
+            .filter_map(Slot::waiting_mut);
+        for segment in waiting {
             segment.count_fast_ack(timestamp);
         }
     }
@@ -257,32 +301,102 @@ impl Sender {
         head.len()
     }
 
-    /// Whether `sequence_number` is numbered and not acknowledged
-    /// cumulatively.
-    fn is_in_flight(&self, sequence_number: SequenceNumber) -> bool {
-        !sequence_number.is_before(self.unacknowledged()) && sequence_number.is_before(self.next)
+    /// The slot of `sequence_number`, if it is numbered and not
+    /// acknowledged cumulatively.
+    fn position(&self, sequence_number: SequenceNumber) -> Option<usize> {
+        let distance = sequence_number.distance_from(self.unacknowledged());
+        usize::try_from(distance)
+            .ok()
+            .filter(|&index| index < self.in_flight.len())
     }
 
-    /// Number of leading segments numbered before `sequence_number`.
-    fn count_before(&self, sequence_number: SequenceNumber) -> usize {
-        self.in_flight
-            .iter()
-            .take_while(|segment| sequence_number.is_after(segment.sequence_number()))
-            .count()
+    /// Drop the slots acknowledged ahead of the oldest waiting segment.
+    fn trim(&mut self) {
+        let acknowledged = |slot: &mut Slot| matches!(slot, Slot::Acknowledged);
+        // Most ACKs leave no such slot: then skip the look at the front.
+        while self.outstanding < self.in_flight.len()
+            && self.in_flight.pop_front_if(acknowledged).is_some()
+        {}
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use assert2::check;
+    use proptest::collection::vec;
+    use proptest::prelude::{prop_assert_eq, prop_oneof, proptest, Just, Strategy};
     use rstest::rstest;
 
-    use super::Sender;
+    use super::{OutgoingSegment, Sender};
     use crate::settings::Mode;
     use crate::SequenceNumber;
 
     const MSS: usize = 100;
     const WINDOW: u16 = 32;
+
+    /// One call to the sender. An ACK names its segment by the distance
+    /// from two numbers before the oldest unacknowledged one, so it also
+    /// hits acknowledged segments and ones not numbered yet.
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        /// Queue a message of this many segments.
+        Enqueue(u8),
+        Admit {
+            window: u16,
+        },
+        Acknowledge {
+            distance: u16,
+        },
+        AcknowledgeThrough {
+            distance: u16,
+        },
+    }
+
+    /// The flight as a set of unacknowledged numbers, counted from the
+    /// first one of the session.
+    #[derive(Debug, Default)]
+    struct Model {
+        queued: u16,
+        in_flight: BTreeSet<u16>,
+        next: u16,
+    }
+
+    impl Model {
+        const BEFORE_OLDEST: u16 = 2;
+
+        fn unacknowledged(&self) -> u16 {
+            self.in_flight.first().copied().unwrap_or(self.next)
+        }
+
+        fn flight_size(&self) -> u16 {
+            self.next - self.unacknowledged()
+        }
+
+        fn target(&self, distance: u16) -> u16 {
+            (self.unacknowledged() + distance).saturating_sub(Self::BEFORE_OLDEST)
+        }
+
+        fn enqueue(&mut self, segments: u8) {
+            self.queued += u16::from(segments);
+        }
+
+        fn admit(&mut self, window: u16) {
+            let admitted = window.saturating_sub(self.flight_size()).min(self.queued);
+            self.in_flight.extend(self.next..self.next + admitted);
+            self.next += admitted;
+            self.queued -= admitted;
+        }
+
+        fn acknowledge(&mut self, number: u16) {
+            self.in_flight.remove(&number);
+        }
+
+        fn acknowledge_through(&mut self, next_expected: u16) {
+            self.in_flight = self.in_flight.split_off(&next_expected);
+        }
+    }
 
     #[test]
     fn an_empty_message_still_takes_a_segment() {
@@ -307,5 +421,64 @@ mod tests {
 
         check!(sut.waiting() == 3);
         check!(sut.flight_size() == 4);
+    }
+
+    proptest! {
+        #[test]
+        fn the_flight_holds_the_numbers_a_set_of_unacknowledged_ones_holds(
+            first in prop_oneof![Just(0), Just(u32::MAX - 20)],
+            ops in vec(op(), 0..200),
+        ) {
+            let first = SequenceNumber::from(first);
+            let mut sut = Sender::new(first);
+            let mut model = Model::default();
+            for op in ops {
+                match op {
+                    Op::Enqueue(segments) => {
+                        let data = vec![0; usize::from(segments) * MSS];
+                        prop_assert_eq!(sut.enqueue(&data, MSS, Mode::Message), Ok(data.len()));
+                        model.enqueue(segments);
+                    }
+                    Op::Admit { window } => {
+                        sut.admit(window);
+                        model.admit(window);
+                    }
+                    Op::Acknowledge { distance } => {
+                        let number = model.target(distance);
+                        sut.acknowledge(first.advance(number));
+                        model.acknowledge(number);
+                    }
+                    Op::AcknowledgeThrough { distance } => {
+                        let next_expected = model.target(distance);
+                        sut.acknowledge_through(first.advance(next_expected));
+                        model.acknowledge_through(next_expected);
+                    }
+                }
+
+                let numbers: Vec<_> = sut
+                    .segments()
+                    .map(OutgoingSegment::sequence_number)
+                    .collect();
+                let expected: Vec<_> = model
+                    .in_flight
+                    .iter()
+                    .map(|&number| first.advance(number))
+                    .collect();
+                prop_assert_eq!(numbers, expected);
+                let waiting = usize::from(model.queued) + model.in_flight.len();
+                prop_assert_eq!(sut.waiting(), waiting);
+                prop_assert_eq!(sut.unacknowledged(), first.advance(model.unacknowledged()));
+                prop_assert_eq!(sut.flight_size(), model.flight_size());
+            }
+        }
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        prop_oneof![
+            (1..4u8).prop_map(Op::Enqueue),
+            (0..16u16).prop_map(|window| Op::Admit { window }),
+            (0..20u16).prop_map(|distance| Op::Acknowledge { distance }),
+            (0..20u16).prop_map(|distance| Op::AcknowledgeThrough { distance }),
+        ]
     }
 }
