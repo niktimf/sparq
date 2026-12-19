@@ -10,7 +10,7 @@ use super::congestion::CongestionWindow;
 use super::probe::WindowProbe;
 use super::rtt::RttEstimator;
 use super::segment::{OutgoingSegment, Round, Stamp, Transmission};
-use super::sender::Sender;
+use super::sender::{InFlightIndex, Sender};
 use crate::incoming::Receiver;
 use crate::settings::{CongestionControl, FastResend, Latency, Mode, Settings};
 use crate::time::Moment;
@@ -234,11 +234,11 @@ impl Outgoing {
     pub(crate) fn next_due(
         &mut self,
         batch: &mut SendBatch,
-    ) -> Option<(usize, &mut OutgoingSegment)> {
+    ) -> Option<(InFlightIndex, &mut OutgoingSegment)> {
         let index = match batch.prepared() {
             Some(index) => index,
             None => {
-                let (index, transmission) = batch.prepare_next(self.sender.segments_mut())?;
+                let (index, transmission) = batch.prepare_next(&mut self.sender)?;
                 if transmission == Transmission::Timeout {
                     self.timeouts = self.timeouts.wrapping_add(1);
                 }
@@ -249,7 +249,7 @@ impl Outgoing {
         Some((index, segment))
     }
 
-    pub(crate) fn packet(&self, index: usize) -> &[u8] {
+    pub(crate) fn packet(&self, index: InFlightIndex) -> &[u8] {
         self.sender.packet(index)
     }
 

@@ -11,6 +11,24 @@ use crate::incoming::Receiver;
 use crate::settings::Mode;
 use crate::{Error, KcpResult, SequenceNumber, Timestamp};
 
+/// Position of a segment in the in-flight list of [`Sender`].
+///
+/// A position is valid only until the list changes: an ACK removes a
+/// segment and shifts the later ones. One flush uses its positions while
+/// it holds the session, and `Datagram::retain_pending` copies the packet
+/// at a position before the next input or flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InFlightIndex(usize);
+
+impl InFlightIndex {
+    pub(crate) const FIRST: Self = Self(0);
+
+    #[must_use]
+    pub(crate) fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
 /// Queues outgoing data and tracks segments until the peer acknowledges
 /// them.
 pub(crate) struct Sender {
@@ -66,24 +84,32 @@ impl Sender {
         u16::try_from(size).unwrap_or(u16::MAX)
     }
 
-    pub(crate) fn get(&self, index: usize) -> Option<&OutgoingSegment> {
-        self.in_flight.get(index)
+    pub(crate) fn get(&self, index: InFlightIndex) -> Option<&OutgoingSegment> {
+        self.in_flight.get(index.0)
     }
 
-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut OutgoingSegment> {
-        self.in_flight.get_mut(index)
+    pub(crate) fn get_mut(&mut self, index: InFlightIndex) -> Option<&mut OutgoingSegment> {
+        self.in_flight.get_mut(index.0)
     }
 
-    pub(crate) fn packet(&self, index: usize) -> &[u8] {
-        self.in_flight[index].packet()
+    pub(crate) fn packet(&self, index: InFlightIndex) -> &[u8] {
+        self.in_flight[index.0].packet()
     }
 
     pub(crate) fn segments(&self) -> impl Iterator<Item = &OutgoingSegment> {
         self.in_flight.iter()
     }
 
-    pub(crate) fn segments_mut(&mut self) -> impl Iterator<Item = &mut OutgoingSegment> {
-        self.in_flight.iter_mut()
+    /// Segments in flight from `start` on, with their positions.
+    pub(crate) fn segments_from(
+        &mut self,
+        start: InFlightIndex,
+    ) -> impl Iterator<Item = (InFlightIndex, &mut OutgoingSegment)> {
+        self.in_flight
+            .iter_mut()
+            .enumerate()
+            .skip(start.0)
+            .map(|(index, segment)| (InFlightIndex(index), segment))
     }
 
     /// Split `data` into segments of at most `mss` bytes and return the

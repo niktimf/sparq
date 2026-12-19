@@ -12,4 +12,5 @@ mod state;
 
 pub(crate) use batch::SendBatch;
 pub(crate) use segment::{OutgoingSegment, Stamp};
+pub(crate) use sender::InFlightIndex;
 pub(crate) use state::Outgoing;

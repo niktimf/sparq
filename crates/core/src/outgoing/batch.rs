@@ -1,7 +1,8 @@
 use std::num::NonZeroU32;
 
 use super::congestion::CongestionWindow;
-use super::segment::{OutgoingSegment, Round, Stamp, Transmission};
+use super::segment::{Round, Stamp, Transmission};
+use super::sender::{InFlightIndex, Sender};
 
 /// Change to the congestion window once a flush has finished.
 #[derive(Clone, Copy, Debug, Default)]
@@ -28,11 +29,11 @@ impl WindowOutcome {
 /// Where a flush stands among the segments in flight.
 #[derive(Clone, Copy, Debug)]
 enum Position {
-    /// Index of the next segment to check.
-    Next(usize),
+    /// Position of the next segment to check.
+    Next(InFlightIndex),
     /// A segment prepared for this flush that waits for room in a datagram.
     /// Its timer already runs, so it is not prepared again.
-    Prepared(usize),
+    Prepared(InFlightIndex),
 }
 
 // Each segment is prepared only when the writer reaches it. An I/O error
@@ -51,7 +52,7 @@ impl SendBatch {
             round,
             send_window,
             outcome: WindowOutcome::Unchanged,
-            position: Position::Next(0),
+            position: Position::Next(InFlightIndex::FIRST),
         }
     }
 
@@ -60,8 +61,8 @@ impl SendBatch {
         &self.round.stamp
     }
 
-    /// Index of the segment prepared but not yet written.
-    pub(super) fn prepared(&self) -> Option<usize> {
+    /// Position of the segment prepared but not yet written.
+    pub(super) fn prepared(&self) -> Option<InFlightIndex> {
         match self.position {
             Position::Next(_) => None,
             Position::Prepared(index) => Some(index),
@@ -69,18 +70,17 @@ impl SendBatch {
     }
 
     /// Prepare the next due segment from the current position and return
-    /// its index.
-    pub(super) fn prepare_next<'s>(
+    /// its position.
+    pub(super) fn prepare_next(
         &mut self,
-        segments: impl Iterator<Item = &'s mut OutgoingSegment>,
-    ) -> Option<(usize, Transmission)> {
+        sender: &mut Sender,
+    ) -> Option<(InFlightIndex, Transmission)> {
         let Position::Next(start) = self.position else {
             return None;
         };
         let round = &self.round;
-        let (index, transmission) = segments
-            .enumerate()
-            .skip(start)
+        let (index, transmission) = sender
+            .segments_from(start)
             .find_map(|(index, segment)| Some((index, segment.prepare(round)?)))?;
         self.outcome = self.outcome.merge(transmission);
         self.position = Position::Prepared(index);
@@ -90,7 +90,7 @@ impl SendBatch {
     /// Move past the prepared segment once it is in a datagram.
     pub(super) fn written(&mut self) {
         if let Position::Prepared(index) = self.position {
-            self.position = Position::Next(index + 1);
+            self.position = Position::Next(index.next());
         }
     }
 
