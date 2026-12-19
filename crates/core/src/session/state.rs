@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use sparq_wire::KCP_OVERHEAD;
 
-use super::conversation::ConversationId;
 use super::datagram::{Datagram, Mtu};
 use super::flush::Flush;
 use super::input::{Input, Segments};
@@ -13,7 +12,7 @@ use crate::outgoing::Outgoing;
 use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::{FastResend, Mode, Settings};
 use crate::time::{ceil_millis, Clock, Reading};
-use crate::KcpResult;
+use crate::{ConversationId, KcpResult};
 
 /// KCP state for a single conversation.
 ///

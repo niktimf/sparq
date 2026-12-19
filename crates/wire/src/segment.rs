@@ -1,6 +1,6 @@
 use bytes::{Buf, BufMut, BytesMut};
 
-use crate::{Command, DecodeError, EncodeError};
+use crate::{Command, ConversationId, DecodeError, EncodeError};
 
 /// Size of the fixed KCP header in bytes.
 pub const KCP_OVERHEAD: usize = 24;
@@ -9,7 +9,7 @@ pub const KCP_OVERHEAD: usize = 24;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
     /// Conversation ID shared by both endpoints.
-    pub conv: u32,
+    pub conv: ConversationId,
     /// Operation carried by this segment.
     pub cmd: Command,
     /// Number of fragments following this one in the same message.
@@ -34,7 +34,7 @@ impl Header {
         let len = u32::try_from(payload_len).map_err(|_| EncodeError(payload_len))?;
         let mut bytes = [0; KCP_OVERHEAD];
         let mut out = &mut bytes[..];
-        out.put_u32_le(self.conv);
+        out.put_u32_le(self.conv.get());
         out.put_u8(u8::from(self.cmd));
         out.put_u8(self.frg);
         out.put_u16_le(self.wnd);
@@ -96,7 +96,7 @@ pub fn decode(mut input: &[u8]) -> Result<(Segment<'_>, &[u8]), DecodeError> {
         return Err(DecodeError::TruncatedHeader { len: input.len() });
     }
 
-    let conv = input.get_u32_le();
+    let conv = ConversationId::from(input.get_u32_le());
     let cmd = input.get_u8();
     let frg = input.get_u8();
     let wnd = input.get_u16_le();

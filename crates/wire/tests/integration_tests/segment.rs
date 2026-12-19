@@ -3,7 +3,7 @@ use bytes::BytesMut;
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_assert_eq, prop_oneof, proptest, Just};
 use rstest::rstest;
-use sparq_wire::{decode, Command, DecodeError, Header, Segment};
+use sparq_wire::{decode, Command, ConversationId, DecodeError, Header, Segment};
 
 // Заголовок KCP и три байта данных в порядке полей ikcp.c.
 const PUSH: &[u8] = &[
@@ -13,7 +13,7 @@ const PUSH: &[u8] = &[
 fn push() -> Segment<'static> {
     Segment {
         header: Header {
-            conv: 0x0403_0201,
+            conv: ConversationId::new(0x0403_0201),
             cmd: Command::Push,
             frg: 5,
             wnd: 0x0706,
@@ -142,6 +142,7 @@ proptest! {
         payload in vec(any::<u8>(), 0..=512),
         suffix in vec(any::<u8>(), 0..=32),
     ) {
+        let conv = ConversationId::new(conv);
         let segment = Segment {
             header: Header { conv, cmd, frg, wnd, ts, sn, una },
             payload: &payload,

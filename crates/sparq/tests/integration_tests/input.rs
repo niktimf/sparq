@@ -147,11 +147,12 @@ fn changing_the_conversation_preserves_the_rest_of_the_segment() {
     let mut segment = Segment::push(0x1234_5678, b"data");
     let mut datagram = segment.encode();
     segment.conv = 0x89ab_cdef;
+    let id = ConversationId::new(segment.conv);
 
-    set_conv(&mut datagram, segment.conv);
+    set_conv(&mut datagram, id);
 
     check!(datagram == segment.encode());
-    check!(get_conv(&datagram) == segment.conv);
+    check!(get_conv(&datagram) == id);
     check!(get_sn(&datagram) == 0x1234_5678);
 }
 

@@ -3,13 +3,12 @@ use std::time::Duration;
 use sparq_wire::{decode, get_conv, Command, Segment, KCP_OVERHEAD};
 use tracing::trace;
 
-use super::conversation::ConversationId;
 use crate::incoming::Receiver;
 use crate::outgoing::Outgoing;
 use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::FastResend;
 use crate::time::Clock;
-use crate::{Error, KcpResult};
+use crate::{ConversationId, Error, KcpResult};
 
 /// The ACK of a datagram that drives fast resends of earlier segments.
 #[derive(Clone, Copy, Debug)]
@@ -63,7 +62,7 @@ impl<'d> Segments<'d> {
             return Ok(None);
         }
         // A foreign ID takes precedence over command and length errors.
-        let found = ConversationId::from(get_conv(self.rest));
+        let found = get_conv(self.rest);
         if found != expected {
             return Err(Error::ConversationMismatch { expected, found });
         }

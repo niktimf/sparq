@@ -2,24 +2,24 @@
 
 use bytes::{Buf, BufMut};
 
-use crate::KCP_OVERHEAD;
+use crate::{ConversationId, KCP_OVERHEAD};
 
 /// Read the conversation ID without validating the command or payload.
 ///
 /// # Panics
 /// Panics if `buf` is shorter than [`KCP_OVERHEAD`].
-pub fn get_conv(mut buf: &[u8]) -> u32 {
+pub fn get_conv(mut buf: &[u8]) -> ConversationId {
     assert!(buf.len() >= KCP_OVERHEAD);
-    buf.get_u32_le()
+    ConversationId::from(buf.get_u32_le())
 }
 
 /// Replace the conversation ID of the first segment.
 ///
 /// # Panics
 /// Panics if `buf` is shorter than [`KCP_OVERHEAD`].
-pub fn set_conv(mut buf: &mut [u8], conv: u32) {
+pub fn set_conv(mut buf: &mut [u8], conv: ConversationId) {
     assert!(buf.len() >= KCP_OVERHEAD);
-    buf.put_u32_le(conv);
+    buf.put_u32_le(conv.get());
 }
 
 /// Read the sequence number without validating the command or payload.

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use assert2::assert;
 use bytes::BytesMut;
-use sparq_core::wire::{Command, Header, Segment};
+use sparq_core::wire::{Command, ConversationId, Header, Segment};
 use sparq_core::{CongestionControl, Error, FastResend, Flush, Latency, Session, Settings};
 
 /// Low latency, flushes every 20 ms, no fast resend and no congestion
@@ -21,7 +21,7 @@ pub(crate) fn packet(wnd: u16, headers: &[(Command, u32, u32)]) -> Vec<u8> {
     for &(cmd, sn, ts) in headers {
         Segment {
             header: Header {
-                conv: 7,
+                conv: ConversationId::new(7),
                 cmd,
                 frg: 0,
                 wnd,

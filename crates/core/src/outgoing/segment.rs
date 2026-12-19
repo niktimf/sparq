@@ -110,7 +110,7 @@ impl OutgoingSegment {
     /// [`Self::prepare`] in that flush.
     fn header(&self, stamp: &Stamp) -> Header {
         Header {
-            conv: stamp.conv.get(),
+            conv: stamp.conv,
             cmd: Command::Push,
             frg: self.fragment.remaining,
             wnd: stamp.window,

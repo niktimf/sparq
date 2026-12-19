@@ -1,13 +1,12 @@
 use sparq_wire::{Command, Header, Segment};
 
-use super::conversation::ConversationId;
 use super::datagram::Placement;
 use super::state::Session;
 use crate::incoming::PendingAck;
 use crate::outgoing::{SendBatch, Stamp};
 use crate::serial::SequenceNumber;
 use crate::time::Tick;
-use crate::{Error, KcpResult};
+use crate::{ConversationId, Error, KcpResult};
 
 /// What every ACK and window probe of one flush carries besides its
 /// command and echo.
@@ -24,7 +23,7 @@ impl Control {
     fn segment(self, cmd: Command, echo: Option<PendingAck>) -> Segment<'static> {
         let (sn, ts) = echo.map_or((0, 0), |ack| (ack.sn.get(), ack.ts.as_millis()));
         let header = Header {
-            conv: self.conv.get(),
+            conv: self.conv,
             cmd,
             frg: 0,
             wnd: self.window,
