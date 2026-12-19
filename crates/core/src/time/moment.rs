@@ -14,7 +14,8 @@ impl Moment {
     /// Whole milliseconds modulo 2^32, as the header keeps them.
     pub(crate) fn wrapped_millis(self) -> u32 {
         // The header keeps the low 32 bits of the milliseconds.
-        self.0.as_millis() as u32
+        let [b0, b1, b2, b3, ..] = self.0.as_millis().to_le_bytes();
+        u32::from_le_bytes([b0, b1, b2, b3])
     }
 
     /// Time left until `deadline`, or `None` once it has been reached.

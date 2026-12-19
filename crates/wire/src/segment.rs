@@ -103,7 +103,8 @@ pub fn decode(mut input: &[u8]) -> Result<(Segment<'_>, &[u8]), DecodeError> {
     let timestamp = Timestamp::from_millis(input.get_u32_le());
     let sequence_number = SequenceNumber::from(input.get_u32_le());
     let next_expected_sequence_number = SequenceNumber::from(input.get_u32_le());
-    let len = input.get_u32_le() as usize;
+    // A length beyond the address space cannot fit the input either.
+    let len = usize::try_from(input.get_u32_le()).unwrap_or(usize::MAX);
 
     let (payload, rest) = input
         .split_at_checked(len)

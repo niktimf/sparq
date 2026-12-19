@@ -122,7 +122,7 @@ impl CongestionWindow {
 
     // Mtu keeps MSS within u32, so its square fits in u64.
     fn wide(mss: usize) -> u64 {
-        mss as u64
+        u64::try_from(mss).unwrap_or(u64::MAX)
     }
 }
 
