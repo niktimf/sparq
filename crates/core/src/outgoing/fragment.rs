@@ -3,13 +3,32 @@ use sparq_wire::{Header, KCP_OVERHEAD};
 
 use crate::{KcpResult, SequenceNumber};
 
+/// What the buffer of a fragment holds before its payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    /// Room for the header: a full segment goes out as one packet
+    /// without a copy.
+    ReservedHeader,
+    /// Nothing: the datagram copies the payload after a header.
+    PayloadOnly,
+}
+
+impl Layout {
+    fn payload_offset(self) -> usize {
+        match self {
+            Self::ReservedHeader => KCP_OVERHEAD,
+            Self::PayloadOnly => 0,
+        }
+    }
+}
+
 /// A queued fragment gets its sequence number on entering the send window.
 pub(super) struct Fragment<N = ()> {
     pub(super) sequence_number: N,
     /// Number of following fragments, zero in stream mode.
     pub(super) remaining: u8,
     bytes: BytesMut,
-    has_prefix: bool,
+    layout: Layout,
 }
 
 impl Fragment {
@@ -24,7 +43,7 @@ impl Fragment {
             sequence_number: (),
             remaining,
             bytes,
-            has_prefix: true,
+            layout: Layout::ReservedHeader,
         }
     }
 
@@ -33,7 +52,7 @@ impl Fragment {
             sequence_number: (),
             remaining,
             bytes,
-            has_prefix: false,
+            layout: Layout::PayloadOnly,
         }
     }
 
@@ -43,7 +62,7 @@ impl Fragment {
         let len = self.bytes.len();
         let capacity = self.bytes.capacity();
         let needed = len + data.len();
-        if needed > capacity && !self.has_prefix {
+        if needed > capacity && self.layout == Layout::PayloadOnly {
             let target = capacity.saturating_mul(GROWTH);
             if needed < target && target <= mss {
                 self.bytes.reserve(target - len);
@@ -57,25 +76,21 @@ impl Fragment {
             sequence_number,
             remaining: self.remaining,
             bytes: self.bytes,
-            has_prefix: self.has_prefix,
+            layout: self.layout,
         }
     }
 }
 
 impl<N> Fragment<N> {
     pub(super) fn payload(&self) -> &[u8] {
-        if self.has_prefix {
-            &self.bytes[KCP_OVERHEAD..]
-        } else {
-            &self.bytes
-        }
+        &self.bytes[self.layout.payload_offset()..]
     }
 }
 
 impl Fragment<SequenceNumber> {
     /// Refresh the header on every transmission, including retransmissions.
     pub(super) fn write_packet(&mut self, header: Header, mtu: usize) -> KcpResult<bool> {
-        if !self.has_prefix || self.bytes.len() != mtu {
+        if self.layout == Layout::PayloadOnly || self.bytes.len() != mtu {
             return Ok(false);
         }
         let encoded = header.encode(self.payload().len())?;
