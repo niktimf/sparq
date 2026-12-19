@@ -3,6 +3,8 @@ set -eu
 
 cd "$(dirname "$0")/.."
 cargo fmt --all --check
+# Needs cargo-deny: cargo install --locked cargo-deny
+cargo deny --locked check
 
 core_deps=$(cargo tree --locked -p sparq-core -p sparq-wire --all-features \
     --edges normal --prefix none --color never)
