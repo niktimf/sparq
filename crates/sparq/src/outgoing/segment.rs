@@ -20,7 +20,8 @@ pub(crate) struct Sent {
     pub(crate) timestamp: Timestamp,
 }
 
-/// Values fixed by the session for all segments of a flush.
+/// Retransmissions use the base timeout captured at the start of the flush.
+/// Backoff can raise the timeout for new segments during that same flush.
 #[derive(Debug)]
 pub(crate) struct Timing {
     pub(crate) timeout: Duration,

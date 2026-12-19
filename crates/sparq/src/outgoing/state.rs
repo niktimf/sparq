@@ -115,6 +115,11 @@ impl Outgoing {
     }
 
     pub(crate) fn apply(&mut self, config: Config) {
+        if self.config.minimum_timeout() != config.minimum_timeout()
+            || self.config.settings().interval != config.settings().interval
+        {
+            self.rtt.clear_backoff();
+        }
         if let Some(policy) = config.settings().fast_resend.policy() {
             if self.last_policy.is_some_and(|last| last != policy) {
                 self.sender.clear_fast_acks();
@@ -189,7 +194,7 @@ impl Outgoing {
             CongestionControl::Disabled => limit,
         };
         let timing = Timing {
-            timeout: self.rtt.timeout(&self.config),
+            timeout: self.rtt.base(&self.config),
             minimum: self.config.minimum_timeout(),
             delays: self.config.delays(),
         };
@@ -239,21 +244,31 @@ impl Outgoing {
         let attempts = match plan {
             Transmission::First => {
                 self.first_transmissions = self.first_transmissions.saturating_add(1);
-                self.sender.admit(sent, &batch.timing);
+                let timeout = self.rtt.first_send(batch.timing.timeout);
+                let timing = Timing {
+                    timeout,
+                    ..batch.timing
+                };
+                self.sender.admit(sent, &timing);
                 std::num::NonZeroU32::MIN
             }
             Transmission::Repeat { index, reason } => {
-                let segment = self
-                    .sender
-                    .get_mut(index)
-                    .expect("a planned retry remains in flight while borrowed");
                 let counter = match reason {
-                    Retry::Timeout => &mut self.timeout_retransmissions,
+                    Retry::Timeout => {
+                        if !self.sender.has_selective_acks() {
+                            let newer = self.sender.newer_than(index);
+                            self.rtt.on_timeout(newer, batch.timing.timeout);
+                        }
+                        &mut self.timeout_retransmissions
+                    }
                     Retry::Fast { .. } => &mut self.fast_retransmissions,
                 };
                 *counter = counter.saturating_add(1);
                 batch.record(reason);
-                segment.repeat(reason, sent, &batch.timing)
+                self.sender
+                    .get_mut(index)
+                    .expect("a planned retry remains in flight while borrowed")
+                    .repeat(reason, sent, &batch.timing)
             }
         };
         if attempts >= self.config.settings().max_transmissions {

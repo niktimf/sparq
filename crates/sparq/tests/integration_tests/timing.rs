@@ -166,19 +166,21 @@ fn the_first_retry_is_due_two_hundred_milliseconds_after_confirmation() {
     check!(sut.flush_at(now + ms(250)).datagram().is_some());
 }
 
-#[test]
-fn acknowledgements_after_a_retransmission_do_not_sample_rtt() {
+#[rstest]
+#[case::original(0)]
+#[case::retry(200)]
+fn acknowledgements_after_a_retransmission_do_not_sample_rtt(#[case] echo: u32) {
     let now = Instant::now();
     let mut sut = stream(low_latency(), now);
     sut.write(b"A").unwrap();
     updates(&mut sut, now, [0, 200]);
 
-    sut.input_at(now + ms(210), &Segment::ack(0, 200).encode())
+    sut.input_at(now + ms(210), &Segment::ack(0, echo).encode())
         .unwrap();
 
     check!(sut.stats().srtt.is_none());
     check!(sut.stats().rttvar.is_none());
-    check!(sut.stats().rto == ms(200));
+    check!(sut.stats().rto == ms(400));
 }
 
 #[test]

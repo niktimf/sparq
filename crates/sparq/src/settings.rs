@@ -45,6 +45,8 @@ pub struct Settings {
     /// Whole milliseconds, 10 through 5000 inclusive.
     pub interval: Duration,
     /// Whole milliseconds, 1 through 60000 inclusive. Defaults to the latency profile.
+    /// Changing the effective minimum or the update interval clears temporary
+    /// backoff for new sends and preserves deadlines already assigned.
     pub minimum_timeout: Option<Duration>,
     pub fast_resend: FastResend,
     pub congestion_control: CongestionControl,

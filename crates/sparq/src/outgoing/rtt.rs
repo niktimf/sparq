@@ -58,11 +58,15 @@ impl Smoothed {
     }
 }
 
-/// Retransmission timeout derived from the round trips of acknowledged
-/// segments.
+/// The measured timeout and a temporary floor for new transmissions
+/// when retransmissions prevent taking unambiguous samples.
 #[derive(Debug, Default)]
 pub(crate) struct RttEstimator {
     smoothed: Option<Smoothed>,
+    backoff_floor: Duration,
+    /// First transmissions since the last change of estimate. The flight
+    /// spans at most u16::MAX numbers, so older sends never matter.
+    recent: u16,
 }
 
 impl RttEstimator {
@@ -76,11 +80,41 @@ impl RttEstimator {
         self.smoothed.map(|value| value.variation)
     }
 
-    pub(crate) fn timeout(&self, config: &Config) -> Duration {
+    /// Existing segments have their own backoff and only need this base.
+    pub(super) fn base(&self, config: &Config) -> Duration {
         let base = self.smoothed.map_or(Self::INITIAL_TIMEOUT, |value| {
             value.timeout(config.settings().interval)
         });
         base.clamp(config.minimum_timeout(), Config::MAX_TIMEOUT)
+    }
+
+    pub(super) fn timeout(&self, config: &Config) -> Duration {
+        self.effective(self.base(config))
+    }
+
+    fn effective(&self, base: Duration) -> Duration {
+        base.max(self.backoff_floor)
+    }
+
+    pub(super) fn first_send(&mut self, base: Duration) -> Duration {
+        self.recent = self.recent.saturating_add(1);
+        self.effective(base)
+    }
+
+    pub(super) fn on_timeout(&mut self, newer: usize, base: Duration) {
+        const BACKOFF: u32 = 2;
+        // Only a segment sent with the current estimate can disprove it.
+        // This also limits a whole flight of expirations to one increase.
+        if newer < usize::from(self.recent) {
+            let current = self.effective(base);
+            self.backoff_floor = current.saturating_mul(BACKOFF).min(Config::MAX_TIMEOUT);
+            self.recent = 0;
+        }
+    }
+
+    pub(super) fn clear_backoff(&mut self) {
+        self.backoff_floor = Duration::ZERO;
+        self.recent = 0;
     }
 
     #[inline]
@@ -90,6 +124,7 @@ impl RttEstimator {
             |smoothed| smoothed.update(sample),
         );
         self.smoothed = Some(smoothed);
+        self.clear_backoff();
     }
 }
 

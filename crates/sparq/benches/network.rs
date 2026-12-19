@@ -1,6 +1,10 @@
 //! cargo bench --locked -p sparq --bench network
 //! Virtual delivery times use the session clocks. Wall cost includes the simulator.
+//! SPARQ_NETWORK_SEED (0..=255) changes only the paths, keeping the payload fixed.
 
+use std::env;
+use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use sparq::{FastResend, StreamSession};
@@ -14,6 +18,39 @@ mod traffic;
 use path::{Channel, Path};
 use support::profile::{self, FAST, ID};
 use traffic::{Traffic, Workload};
+
+#[derive(Clone, Copy)]
+struct NetworkSeed(u8);
+
+impl FromStr for NetworkSeed {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
+    }
+}
+
+impl NetworkSeed {
+    const ENV: &str = "SPARQ_NETWORK_SEED";
+    const DEFAULT: Self = Self(42);
+
+    fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
+        let seed = match env::var(Self::ENV) {
+            Ok(value) => value.parse()?,
+            Err(env::VarError::NotPresent) => Self::DEFAULT,
+            Err(error) => return Err(Box::new(error)),
+        };
+        Ok(seed)
+    }
+
+    fn data(self) -> u8 {
+        self.0
+    }
+
+    fn acks(self) -> u8 {
+        self.0.wrapping_add(1)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct Case {
@@ -36,6 +73,7 @@ impl Case {
         workload: Workload::Mixed,
         ..Self::CLEAN
     };
+    const DETOUR: Self = Self::MIXED.both(Channel::DETOUR);
     const LONG_DELAY: Self = Self::CLEAN.both(Channel::LONG_DELAY);
     const NARROW: Self = Self::MIXED.both(Channel::NARROW_JITTER);
     const WIDE: Self = Self::MIXED.both(Channel::WIDE_JITTER);
@@ -84,6 +122,14 @@ impl Case {
         Self::WIDE
             .with_minimum(Self::MIXED_RTO)
             .named("mixed-100..300-rto800"),
+        Self::MIXED.both(Channel::RISE).named("mixed-rtt-rise"),
+        Self::DETOUR.named("mixed-rtt-return"),
+        Self::DETOUR
+            .forward(Channel::DETOUR_LOSS)
+            .named("mixed-rtt-loss"),
+        Self::CLEAN
+            .forward(Channel::QUEUE_12MS)
+            .named("overflow-12ms"),
     ];
 
     const fn named(self, name: &'static str) -> (&'static str, Self) {
@@ -120,11 +166,11 @@ struct Simulation {
     acks: Path,
     traffic: Traffic,
     closed_window: bool,
+    base_timeouts: Vec<Duration>,
 }
 
 impl Simulation {
-    fn new(case: Case, fast: FastResend) -> Self {
-        const ACK_SEED: [u8; 32] = [43; 32];
+    fn new(case: Case, fast: FastResend, seed: NetworkSeed) -> Self {
         let (mut origin, mut peer) = match case.workload {
             Workload::Bulk => {
                 let client = profile::client(fast);
@@ -143,6 +189,7 @@ impl Simulation {
         let sender = StreamSession::new(ID, origin, start).unwrap();
         let receiver = StreamSession::new(ID, peer, start).unwrap();
         let traffic = Traffic::from(case.workload);
+        let base_timeouts = Vec::with_capacity(case.data.checkpoints().len());
         Self {
             case,
             start,
@@ -150,9 +197,10 @@ impl Simulation {
             sender,
             receiver,
             traffic,
-            data: Path::new(case.data, start, &profile::SEED),
-            acks: Path::new(case.acks, start, &ACK_SEED),
+            data: Path::new(case.data, start, seed.data()),
+            acks: Path::new(case.acks, start, seed.acks()),
             closed_window: false,
+            base_timeouts,
         }
     }
 
@@ -165,7 +213,13 @@ impl Simulation {
             self.traffic.drain(elapsed, &mut self.receiver);
         }
         if self.sender.next_update_at(now) == now {
-            self.closed_window |= self.sender.stats().remote_window == 0;
+            let sent = self.sender.stats();
+            self.closed_window |= sent.remote_window == 0;
+            let checkpoints = self.case.data.checkpoints();
+            if checkpoints.get(self.base_timeouts.len()) == Some(&elapsed) {
+                assert!(sent.srtt.is_some(), "expected a warmed-up sender");
+                self.base_timeouts.push(sent.rto);
+            }
             self.traffic.write(elapsed, &mut self.sender);
             self.data.send(now, self.sender.update_at(now));
         }
@@ -215,6 +269,7 @@ impl Simulation {
     }
 
     fn verify(&self) {
+        assert_eq!(self.base_timeouts.len(), self.case.data.checkpoints().len());
         self.traffic.verify();
         let received = self.receiver.stats();
         assert_eq!(received.deferred.segments, 0);
@@ -237,10 +292,19 @@ impl Simulation {
         let cost = wall.as_secs_f64() * 1e9 / bytes;
         let finish = self.now - self.start;
         let overflow = self.data.overflow + self.acks.overflow;
+        let timeouts = match self.base_timeouts.as_slice() {
+            [warm, slow] => format!(
+                " base_ms={}/{}/{}",
+                warm.as_millis(),
+                slow.as_millis(),
+                sent.rto.as_millis()
+            ),
+            _ => String::new(),
+        };
         println!(
             "{name:21} {policy:5} {goodput:6.2} MiB/s finish={finish:.3?} \
              drops={}/{} overflow={overflow} injected={}/{} fast={} rto={} \
-             dup={} reorder={} wall={cost:.2} ns/B {}",
+             dup={} reorder={} wall={cost:.2} ns/B {}{timeouts}",
             self.data.lost,
             self.acks.lost,
             self.data.injected,
@@ -254,17 +318,31 @@ impl Simulation {
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     const SAMPLES: usize = 5;
-    println!("DATA/ACK drops exclude queue overflow. Block p50/p95/p99 in ms. Median wall cost of {SAMPLES} runs.");
+    let seed = match NetworkSeed::from_env() {
+        Ok(seed) => seed,
+        Err(error) => {
+            eprintln!(
+                "{} must be an integer in 0..=255 ({error})",
+                NetworkSeed::ENV
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "DATA/ACK seeds={}/{}. Drops exclude queue overflow. Block p50/p95/p99 in ms. Median wall cost of {SAMPLES} runs.",
+        seed.data(), seed.acks()
+    );
     for &(name, case) in Case::CASES {
         for (policy, fast) in [("off", FastResend::Off), ("fast2", FAST)] {
-            let mut warmup = Simulation::new(case, fast);
+            let mut warmup = Simulation::new(case, fast, seed);
             warmup.run();
             let mut times =
-                std::array::from_fn::<_, SAMPLES, _>(|_| Simulation::new(case, fast).run());
+                std::array::from_fn::<_, SAMPLES, _>(|_| Simulation::new(case, fast, seed).run());
             times.sort_unstable();
             warmup.report(name, policy, times[SAMPLES / 2]);
         }
     }
+    ExitCode::SUCCESS
 }

@@ -84,6 +84,7 @@ Clippy и тесты с фичами и без них. Отдельно пров
 
 - [Тесты сессии](crates/sparq/tests/integration_tests/main.rs) и [проверка на 32 битах](docs/test-plan.md)
 - [Бенчмарк ядра и результаты до и после перехода](docs/performance.md)
+- [Адаптивный таймаут и результаты при смене задержки](docs/adaptive-timeout.md)
 - [Виртуальная сеть, сценарии Glimmer и их ограничения](docs/network.md)
 
 ## Лицензия

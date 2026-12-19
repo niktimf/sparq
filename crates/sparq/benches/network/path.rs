@@ -8,22 +8,40 @@ use sparq::{Flush, Stats, StreamSession};
 use crate::support::profile::{self, LINK_OVERHEAD};
 
 const PERCENT: u32 = 100;
+const DEFAULT_DELAY: Duration = Duration::from_millis(5);
+const LONG_DELAY: Duration = Duration::from_millis(120);
+
+#[derive(Clone, Copy, Debug)]
+struct LossBurst {
+    start: Duration,
+    count: usize,
+}
+
+impl LossBurst {
+    fn drops(self, lost: usize, elapsed: Duration) -> bool {
+        elapsed >= self.start && lost < self.count
+    }
+
+    fn verify(self, lost: usize) {
+        assert_eq!(lost, self.count);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Loss {
     None,
-    First(usize),
+    Burst(LossBurst),
     Blackout,
     Percent(u32),
 }
 
 impl Loss {
-    fn drops(self, number: usize, elapsed: Duration, rng: &mut TestRng) -> bool {
+    fn drops(self, lost: usize, elapsed: Duration, rng: &mut TestRng) -> bool {
         const OUTAGE: std::ops::Range<Duration> =
             Duration::from_millis(100)..Duration::from_millis(340);
         match self {
             Self::None => false,
-            Self::First(count) => number <= count,
+            Self::Burst(burst) => burst.drops(lost, elapsed),
             Self::Blackout => OUTAGE.contains(&elapsed),
             Self::Percent(percent) => rng.random_ratio(percent, PERCENT),
         }
@@ -31,24 +49,50 @@ impl Loss {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct DelayChange {
+    final_delay: Duration,
+}
+
+impl DelayChange {
+    const CHECKPOINTS: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1800)];
+    const RISE: Self = Self {
+        final_delay: LONG_DELAY,
+    };
+    const DETOUR: Self = Self {
+        final_delay: DEFAULT_DELAY,
+    };
+
+    fn sample(self, elapsed: Duration) -> Duration {
+        let [rise, end] = Self::CHECKPOINTS;
+        if elapsed < rise {
+            DEFAULT_DELAY
+        } else if elapsed < end {
+            LONG_DELAY
+        } else {
+            self.final_delay
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Delay {
     Fixed(Duration),
+    Change(DelayChange),
     LateFirst,
     LateBatch,
     Uniform { min: Duration, max: Duration },
 }
 
 impl Delay {
-    const DEFAULT: Duration = Duration::from_millis(5);
-
     fn sample(self, number: usize, elapsed: Duration, rng: &mut TestRng) -> Duration {
         const FIRST_LAG: Duration = Duration::from_millis(70);
         const BATCH_LAG: Duration = Duration::from_millis(250);
         match self {
             Self::Fixed(delay) => delay,
-            Self::LateBatch if elapsed < profile::INTERVAL => Self::DEFAULT + BATCH_LAG,
-            Self::LateFirst if number == 1 => Self::DEFAULT + FIRST_LAG,
-            Self::LateBatch | Self::LateFirst => Self::DEFAULT,
+            Self::Change(change) => change.sample(elapsed),
+            Self::LateBatch if elapsed < profile::INTERVAL => DEFAULT_DELAY + BATCH_LAG,
+            Self::LateFirst if number == 1 => DEFAULT_DELAY + FIRST_LAG,
+            Self::LateBatch | Self::LateFirst => DEFAULT_DELAY,
             Self::Uniform { min, max } => {
                 // Use whole milliseconds to keep the seeded Glimmer runs comparable.
                 let min_ms = u64::try_from(min.as_millis()).unwrap();
@@ -74,7 +118,7 @@ impl Channel {
         per_byte: Duration::from_nanos(160), // 50 Mbit/s
         queue_limit: Duration::from_millis(200),
         loss: Loss::None,
-        delay: Delay::Fixed(Delay::DEFAULT),
+        delay: Delay::Fixed(DEFAULT_DELAY),
         duplicate_percent: 0,
     };
     pub(super) const LATE_FIRST: Self = Self {
@@ -89,13 +133,32 @@ impl Channel {
         queue_limit: Duration::from_millis(10),
         ..Self::CLEAN
     };
+    pub(super) const QUEUE_12MS: Self = Self {
+        queue_limit: Duration::from_millis(12),
+        ..Self::CLEAN
+    };
     pub(super) const BLACKOUT: Self = Self {
         loss: Loss::Blackout,
         ..Self::CLEAN
     };
     pub(super) const LONG_DELAY: Self = Self {
-        delay: Delay::Fixed(Duration::from_millis(120)),
+        delay: Delay::Fixed(LONG_DELAY),
         ..Self::CLEAN
+    };
+    pub(super) const RISE: Self = Self {
+        delay: Delay::Change(DelayChange::RISE),
+        ..Self::CLEAN
+    };
+    pub(super) const DETOUR: Self = Self {
+        delay: Delay::Change(DelayChange::DETOUR),
+        ..Self::CLEAN
+    };
+    pub(super) const DETOUR_LOSS: Self = Self {
+        loss: Loss::Burst(LossBurst {
+            start: Duration::from_millis(2400),
+            count: 1,
+        }),
+        ..Self::DETOUR
     };
     pub(super) const SLOW_RETURN: Self = Self {
         per_byte: Duration::from_micros(16),
@@ -129,8 +192,18 @@ impl Channel {
     };
     pub(super) const fn drop_first(count: usize) -> Self {
         Self {
-            loss: Loss::First(count),
+            loss: Loss::Burst(LossBurst {
+                start: Duration::ZERO,
+                count,
+            }),
             ..Self::CLEAN
+        }
+    }
+
+    pub(super) fn checkpoints(self) -> &'static [Duration] {
+        match self.delay {
+            Delay::Change(_) => &DelayChange::CHECKPOINTS,
+            _ => &[],
         }
     }
 
@@ -153,8 +226,9 @@ pub(super) struct Path {
 }
 
 impl Path {
-    pub(super) fn new(channel: Channel, start: Instant, seed: &[u8; 32]) -> Self {
-        let rng = profile::rng(seed);
+    pub(super) fn new(channel: Channel, start: Instant, seed: u8) -> Self {
+        const SEED_LEN: usize = profile::SEED.len();
+        let rng = profile::rng(&[seed; SEED_LEN]);
         Self {
             rng,
             channel,
@@ -193,7 +267,7 @@ impl Path {
         if self
             .channel
             .loss
-            .drops(self.sent, now - self.start, &mut self.rng)
+            .drops(self.lost, now - self.start, &mut self.rng)
         {
             self.lost += 1;
             return;
@@ -218,8 +292,8 @@ impl Path {
     }
 
     pub(super) fn verify(&self) {
-        if let Loss::First(count) = self.channel.loss {
-            assert_eq!(self.lost, count);
+        if let Loss::Burst(burst) = self.channel.loss {
+            burst.verify(self.lost);
         }
     }
 

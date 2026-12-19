@@ -90,6 +90,16 @@ impl Sender {
         self.flight.get_mut(index.0)
     }
 
+    /// A selective ACK shows that some data is getting through despite
+    /// the gap. In that case a timeout need not imply a slower path.
+    pub(super) fn has_selective_acks(&self) -> bool {
+        self.flight.waiting() < self.flight.len()
+    }
+
+    pub(super) fn newer_than(&self, index: InFlightIndex) -> usize {
+        self.flight.len() - index.next().0
+    }
+
     pub(super) fn queued(&mut self, offset: u16) -> Option<(SequenceNumber, &mut Fragment)> {
         let sequence_number = self.next.advance(offset);
         let fragment = self.queue.get_mut(usize::from(offset))?;

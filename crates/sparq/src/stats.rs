@@ -31,7 +31,9 @@ pub struct Stats {
     pub evicted_acks: u64,
     pub srtt: Option<Duration>,
     pub rttvar: Option<Duration>,
-    /// Current base timeout before the first-send margin or retransmission backoff.
+    /// Timeout for new sends before the latency profile's first-send margin.
+    /// Includes temporary backoff until the next unambiguous RTT sample
+    /// or a change to the effective minimum or update interval.
     pub rto: Duration,
     pub send_window: u16,
     pub receive_window: u16,

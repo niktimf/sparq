@@ -146,10 +146,11 @@ fn an_ack_cannot_retire_a_number_that_was_only_prepared() {
 }
 
 #[rstest]
-#[case::first(0, &[1,2])]
-#[case::second(1, &[2])]
+#[case::first(0, 200, &[1,2])]
+#[case::second(1, 400, &[2])]
 fn an_ack_between_cancelled_retry_and_resume_removes_that_retry(
     #[case] accepted: usize,
+    #[case] rto: u64,
     #[case] remaining: &[u32],
 ) {
     let now = Instant::now();
@@ -160,6 +161,7 @@ fn an_ack_between_cancelled_retry_and_resume_removes_that_retry(
     cancel_after(sut.flush_at(due), accepted, due);
     let seq = u32::try_from(accepted).unwrap();
     check!(sut.stats().timeout_retransmissions == u64::from(seq));
+    check!(sut.stats().rto == ms(rto));
 
     sut.input_at(due, &Segment::ack(seq, 0).encode()).unwrap();
 
