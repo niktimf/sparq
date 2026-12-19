@@ -42,9 +42,9 @@ pub(crate) struct Receiver {
     /// First sequence number not yet moved to `ready`.
     next: SequenceNumber,
     window: u16,
-    /// Segments after a gap, ordered by sequence number. All of them lie
-    /// less than a `u16` window past `next`.
-    out_of_order: VecDeque<Fragment>,
+    /// Slot zero belongs to `next`. Gaps up to the last received segment
+    /// are empty slots. Shrinking the window preserves acknowledged data.
+    out_of_order: VecDeque<Option<Fragment>>,
     /// Contiguous segments for the application, at most `window` of them.
     ready: VecDeque<Fragment>,
     acks: Vec<PendingAck>,
@@ -55,7 +55,10 @@ impl fmt::Debug for Receiver {
         f.debug_struct("Receiver")
             .field("next", &self.next)
             .field("window", &self.window)
-            .field("out_of_order.len", &self.out_of_order.len())
+            .field(
+                "out_of_order.len",
+                &self.out_of_order.iter().flatten().count(),
+            )
             .field("ready.len", &self.ready.len())
             .field("acks.len", &self.acks.len())
             .finish()
@@ -131,30 +134,26 @@ impl Receiver {
             return;
         }
 
-        // Offsets from `next` keep the order of the numbers.
-        let next = self.next;
-        let place = self
-            .out_of_order
-            .binary_search_by_key(&sequence_number.distance_from(next), |fragment| {
-                fragment.sequence_number.distance_from(next)
-            });
-        if let Err(index) = place {
-            self.out_of_order.insert(index, Fragment::from(segment));
+        // The window checks above bound the wrapping distance to less than u16::MAX.
+        let Ok(offset) = usize::try_from(sequence_number.distance_from(self.next)) else {
+            return;
+        };
+        if offset >= self.out_of_order.len() {
+            self.out_of_order.resize_with(offset + 1, || None);
         }
-        self.move_ready();
+        self.out_of_order[offset].get_or_insert_with(|| Fragment::from(segment));
+        if offset == 0 {
+            self.move_ready();
+        }
     }
 
     /// Move contiguous segments into `ready` while the window has space.
     pub(crate) fn move_ready(&mut self) {
         while !self.is_full() {
-            let next = self.next;
-            let Some(fragment) = self
-                .out_of_order
-                .pop_front_if(|fragment| fragment.sequence_number == next)
-            else {
+            let Some(Some(fragment)) = self.out_of_order.pop_front_if(|slot| slot.is_some()) else {
                 break;
             };
-            self.next = next.next();
+            self.next = self.next.next();
             self.ready.push_back(fragment);
         }
     }
@@ -237,5 +236,100 @@ impl Receiver {
         }
 
         self.move_ready();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use assert2::check;
+    use proptest::prelude::{any, prop_assert, prop_assert_eq, prop_oneof, proptest, Just};
+    use sparq_wire::{Command, ConversationId, Header, Segment, SequenceNumber, Timestamp};
+
+    use super::Receiver;
+
+    fn push(number: u32, payload: &[u8]) -> Segment<'_> {
+        Segment {
+            header: Header {
+                conversation_id: ConversationId::new(7),
+                command: Command::Push,
+                fragments_remaining: 0,
+                receive_window: 128,
+                timestamp: Timestamp::default(),
+                sequence_number: SequenceNumber::from(number),
+                next_expected_sequence_number: SequenceNumber::default(),
+            },
+            payload,
+        }
+    }
+
+    #[test]
+    fn closing_a_gap_across_zero_delivers_the_first_copy_of_each_fragment() {
+        let mut sut = Receiver::new(SequenceNumber::from(u32::MAX - 1), 128);
+        sut.accept(push(1, b"d"));
+        sut.accept(push(0, b"c"));
+        sut.accept(push(u32::MAX - 1, b"a"));
+        sut.accept(push(0, b"duplicate"));
+
+        sut.accept(push(u32::MAX, b"b"));
+
+        check!(sut.next() == SequenceNumber::from(2));
+        check!(sut.acks().len() == 5);
+        let messages = [(); 4].map(|()| sut.recv_owned().unwrap());
+        check!(messages == [b"a", b"b", b"c", b"d"].map(|bytes| Box::from(&bytes[..])));
+        check!(let Err(crate::Error::NoMessage) = sut.recv_owned());
+    }
+
+    #[test]
+    fn shrinking_the_window_keeps_an_acknowledged_segment_beyond_the_new_edge() {
+        let mut sut = Receiver::new(SequenceNumber::from(0), 129);
+        sut.accept(push(128, b"received"));
+        sut.set_window(128);
+        sut.accept(push(128, b"beyond the new edge"));
+        for number in 0..128 {
+            sut.accept(push(number, b""));
+        }
+
+        let first = sut.recv_owned().unwrap();
+
+        check!(first.is_empty());
+        check!(sut.next() == SequenceNumber::from(129));
+        check!(sut.acks().len() == 129);
+
+        for _ in 1..128 {
+            sut.recv(&mut []).unwrap();
+        }
+        check!(&*sut.recv_owned().unwrap() == b"received");
+        check!(let Err(crate::Error::NoMessage) = sut.recv_owned());
+    }
+
+    proptest! {
+        #[test]
+        fn a_sliding_window_delivers_the_first_payload_for_each_number_in_order(
+            arrivals in proptest::collection::vec(
+                (prop_oneof![4 => Just(0u8), 2 => 1u8..5, 1 => any::<u8>()], any::<u8>()),
+                160..320,
+            )
+        ) {
+            const FIRST: u32 = u32::MAX - 60;
+            let mut sut = Receiver::new(SequenceNumber::from(FIRST), 256);
+            let mut expected = BTreeMap::new();
+            let mut next = 0u32;
+
+            for (offset, payload) in arrivals {
+                let number = next + u32::from(offset);
+                expected.entry(number).or_insert(payload);
+                sut.accept(push(FIRST.wrapping_add(number), &[payload]));
+
+                while let Some(payload) = expected.remove(&next) {
+                    let message = sut.recv_owned().unwrap();
+                    prop_assert_eq!(&*message, &[payload]);
+                    next += 1;
+                }
+                prop_assert!(matches!(sut.recv_owned(), Err(crate::Error::NoMessage)));
+                prop_assert_eq!(sut.next(), SequenceNumber::from(FIRST.wrapping_add(next)));
+            }
+        }
     }
 }

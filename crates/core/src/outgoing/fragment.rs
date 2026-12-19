@@ -55,16 +55,13 @@ impl Fragment {
     }
 
     pub(super) fn extend(&mut self, data: &[u8], mss: usize) {
-        // MTU 1400, 16 writes of 64 B: two reallocations instead of four.
-        const GROWTH: usize = 4;
+        // Grow once for short stream writes without reserving a huge MSS.
+        const MAX_RESERVE: usize = 1400;
         let len = self.bytes.len();
-        let capacity = self.bytes.capacity();
         let needed = len + data.len();
-        if needed > capacity && self.layout == Layout::PayloadOnly {
-            let target = capacity.saturating_mul(GROWTH);
-            if needed < target && target <= mss {
-                self.bytes.reserve(target - len);
-            }
+        let target = mss.min(MAX_RESERVE);
+        if needed > self.bytes.capacity() && needed < target && self.layout == Layout::PayloadOnly {
+            self.bytes.reserve(target - len);
         }
         self.bytes.extend_from_slice(data);
     }
