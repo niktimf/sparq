@@ -1,6 +1,17 @@
 # Один impl у Session
 Утверждено: 2026-12-18
 
+Обновление 19.12.2026. Имена из этого проекта позже изменились:
+
+- `Conversation` удалён: ID закреплён за сессией при создании, а тип
+  `ConversationId` определён в `sparq-wire`;
+- `Outgoing::set_dead_link` теперь называется `set_max_transmissions`;
+- `Settings::with_nodelay` и `set_nodelay` удалены, настройки задаёт
+  `Settings` с именованными полями;
+- `check` и `check_at` теперь называются `update_delay` и
+  `next_update_at`;
+- вместо `InvalidMtu` возвращаются `MtuTooSmall` и `MtuTooLarge`.
+
 ## Задача
 
 У `Session` восемь блоков `impl Session` в восьми файлах `session/`.

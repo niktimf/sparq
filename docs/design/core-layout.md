@@ -50,6 +50,11 @@
 времени сессии в отметку заголовка осталось в ядре. См.
 [типы и поля заголовка](header.md).
 
+Методы `Session` потом собраны в один `impl` в `session/state.rs` по
+проекту [session-types.md](session-types.md). 18.12.2026 `peeksize`,
+`check` и `check_at` переименованы в `next_message_len`, `update_delay`
+и `next_update_at`, а `move_buf`, `input_conv` и `waiting_conv` удалены.
+
 ```text
 crates/core/src/
   lib.rs              mod и pub use
