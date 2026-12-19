@@ -59,14 +59,15 @@ enum State {
 
 /// A numbered PUSH that waits for its ACK.
 pub(crate) struct OutgoingSegment {
-    fragment: Fragment<SequenceNumber>,
+    sequence_number: SequenceNumber,
+    fragment: Fragment,
     state: State,
 }
 
 impl fmt::Debug for OutgoingSegment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OutgoingSegment")
-            .field("sequence_number", &self.fragment.sequence_number)
+            .field("sequence_number", &self.sequence_number)
             .field("remaining", &self.fragment.remaining)
             .field("data.len", &self.fragment.payload().len())
             .field("state", &self.state)
@@ -78,16 +79,16 @@ impl OutgoingSegment {
     // ikcp.c IKCP_FASTACK_LIMIT: later transmissions wait for the timeout.
     const FAST_RESEND_LIMIT: u32 = 5;
 
-    pub(super) fn new(sequence_number: SequenceNumber, queued: Fragment) -> Self {
-        let fragment = queued.number(sequence_number);
+    pub(super) fn new(sequence_number: SequenceNumber, fragment: Fragment) -> Self {
         Self {
+            sequence_number,
             fragment,
             state: State::New,
         }
     }
 
     pub(crate) fn sequence_number(&self) -> SequenceNumber {
-        self.fragment.sequence_number
+        self.sequence_number
     }
 
     pub(crate) fn attempts(&self) -> u32 {
@@ -114,7 +115,7 @@ impl OutgoingSegment {
             fragments_remaining: self.fragment.remaining,
             receive_window: stamp.window,
             timestamp: stamp.timestamp,
-            sequence_number: self.fragment.sequence_number,
+            sequence_number: self.sequence_number,
             next_expected_sequence_number: stamp.next_expected,
         }
     }
