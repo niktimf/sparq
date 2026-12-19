@@ -62,20 +62,21 @@ impl StreamSession {
         self.0.input_at(now, buf, Mode::Stream)
     }
 
-    /// Next periodic flush, never earlier than the supplied time.
+    /// Next periodic flush or earlier paced continuation, never before `now`.
     /// Recompute after input, output, writes and configuration changes.
     pub fn next_update_at(&self, now: Instant) -> Instant {
         self.0.next_update_at(now)
     }
 
-    /// Flush if due, otherwise yield no datagrams.
+    /// Flush on a periodic tick or when pacing allows deferred data to resume.
+    /// Resuming between ticks preserves the periodic schedule.
     pub fn update_at(&mut self, now: Instant) -> Flush<'_> {
         self.0.update_at(now)
     }
 
     /// Force a full flush, including pending ACKs and window probes.
-    /// An early flush keeps the existing deadline. Use this method to retry
-    /// after a definite transport refusal.
+    /// An early flush respects pacing and keeps the periodic deadline.
+    /// Use this method to retry after a definite transport refusal.
     pub fn flush_at(&mut self, now: Instant) -> Flush<'_> {
         self.0.flush_at(now)
     }

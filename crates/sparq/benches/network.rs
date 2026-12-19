@@ -1,8 +1,11 @@
 //! cargo bench --locked -p sparq --bench network
 //! Virtual delivery times use the session clocks. Wall cost includes the simulator.
 //! SPARQ_NETWORK_SEED (0..=255) changes only the paths, keeping the payload fixed.
+//! SPARQ_NETWORK_PACING_BYTES_PER_SECOND sets one sender rate across all paths.
+//! max_flush_bytes counts forward datagrams before drops, excluding link overhead.
 
 use std::env;
+use std::num::{NonZeroU32, ParseIntError};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -19,36 +22,60 @@ use path::{Channel, Path};
 use support::profile::{self, FAST, ID};
 use traffic::{Traffic, Workload};
 
-#[derive(Clone, Copy)]
-struct NetworkSeed(u8);
-
-impl FromStr for NetworkSeed {
-    type Err = std::num::ParseIntError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        value.parse().map(Self)
-    }
+#[derive(Debug, thiserror::Error)]
+enum InvalidParameter {
+    #[error("could not read {name} ({source})")]
+    Environment {
+        name: &'static str,
+        source: env::VarError,
+    },
+    #[error("{name} must be an integer in {range} ({source})")]
+    Number {
+        name: &'static str,
+        range: &'static str,
+        source: ParseIntError,
+    },
 }
 
-impl NetworkSeed {
-    const ENV: &str = "SPARQ_NETWORK_SEED";
-    const DEFAULT: Self = Self(42);
+#[derive(Clone, Copy)]
+struct NetworkConfig {
+    data_seed: u8,
+    pacing_bytes_per_second: Option<NonZeroU32>,
+}
 
-    fn from_env() -> Result<Self, Box<dyn std::error::Error>> {
-        let seed = match env::var(Self::ENV) {
-            Ok(value) => value.parse()?,
-            Err(env::VarError::NotPresent) => Self::DEFAULT,
-            Err(error) => return Err(Box::new(error)),
-        };
-        Ok(seed)
+impl NetworkConfig {
+    fn from_env() -> Result<Self, InvalidParameter> {
+        const DEFAULT_SEED: u8 = 42;
+        const SEED: &str = "SPARQ_NETWORK_SEED";
+        const PACING: &str = "SPARQ_NETWORK_PACING_BYTES_PER_SECOND";
+        let data_seed = Self::parameter(SEED, "0..=255")?.unwrap_or(DEFAULT_SEED);
+        let pacing_bytes_per_second = Self::parameter(PACING, "1..=4294967295")?;
+        Ok(Self {
+            data_seed,
+            pacing_bytes_per_second,
+        })
     }
 
-    fn data(self) -> u8 {
-        self.0
+    fn parameter<T: FromStr<Err = ParseIntError>>(
+        name: &'static str,
+        range: &'static str,
+    ) -> Result<Option<T>, InvalidParameter> {
+        match env::var(name) {
+            Ok(value) => value
+                .parse()
+                .map(Some)
+                .map_err(|source| InvalidParameter::Number {
+                    name,
+                    range,
+                    source,
+                }),
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(source) => Err(InvalidParameter::Environment { name, source }),
+        }
     }
 
-    fn acks(self) -> u8 {
-        self.0.wrapping_add(1)
+    fn ack_seed(self) -> u8 {
+        self.data_seed.wrapping_add(1)
     }
 }
 
@@ -160,7 +187,10 @@ struct Simulation {
     case: Case,
     start: Instant,
     now: Instant,
+    next_tick: Instant,
     sender: StreamSession,
+    sender_updates: usize,
+    max_flush_bytes: usize,
     receiver: StreamSession,
     data: Path,
     acks: Path,
@@ -170,7 +200,7 @@ struct Simulation {
 }
 
 impl Simulation {
-    fn new(case: Case, fast: FastResend, seed: NetworkSeed) -> Self {
+    fn new(case: Case, fast: FastResend, config: NetworkConfig) -> Self {
         let (mut origin, mut peer) = match case.workload {
             Workload::Bulk => {
                 let client = profile::client(fast);
@@ -184,21 +214,26 @@ impl Simulation {
             }
         };
         origin.minimum_timeout = case.minimum_timeout;
+        origin.pacing_bytes_per_second = config.pacing_bytes_per_second;
         peer.minimum_timeout = case.minimum_timeout;
         let start = Instant::now();
         let sender = StreamSession::new(ID, origin, start).unwrap();
         let receiver = StreamSession::new(ID, peer, start).unwrap();
         let traffic = Traffic::from(case.workload);
         let base_timeouts = Vec::with_capacity(case.data.checkpoints().len());
+        let ack_seed = config.ack_seed();
         Self {
             case,
             start,
             now: start,
+            next_tick: start,
             sender,
+            sender_updates: 0,
+            max_flush_bytes: 0,
             receiver,
             traffic,
-            data: Path::new(case.data, start, seed.data()),
-            acks: Path::new(case.acks, start, seed.acks()),
+            data: Path::new(case.data, start, config.data_seed),
+            acks: Path::new(case.acks, start, ack_seed),
             closed_window: false,
             base_timeouts,
         }
@@ -212,7 +247,9 @@ impl Simulation {
         if elapsed >= self.case.read_after {
             self.traffic.drain(elapsed, &mut self.receiver);
         }
-        if self.sender.next_update_at(now) == now {
+        // Pacing can wake the sender between application writes and RTO samples.
+        if self.next_tick == now {
+            self.next_tick += profile::INTERVAL;
             let sent = self.sender.stats();
             self.closed_window |= sent.remote_window == 0;
             let checkpoints = self.case.data.checkpoints();
@@ -221,7 +258,11 @@ impl Simulation {
                 self.base_timeouts.push(sent.rto);
             }
             self.traffic.write(elapsed, &mut self.sender);
-            self.data.send(now, self.sender.update_at(now));
+        }
+        if self.sender.next_update_at(now) == now {
+            self.sender_updates += 1;
+            let bytes = self.data.send(now, self.sender.update_at(now));
+            self.max_flush_bytes = self.max_flush_bytes.max(bytes);
         }
         if self.receiver.next_update_at(now) == now {
             self.acks.send(now, self.receiver.update_at(now));
@@ -257,6 +298,7 @@ impl Simulation {
             let tick = self
                 .sender
                 .next_update_at(self.now)
+                .min(self.next_tick)
                 .min(self.receiver.next_update_at(self.now));
             self.now = self
                 .data
@@ -276,11 +318,18 @@ impl Simulation {
         assert_eq!(received.ready.segments, 0);
         assert_eq!(self.sender.readable_bytes(), 0);
         if !self.case.read_after.is_zero() {
-            assert!(self.closed_window && self.sender.stats().remote_window > 0);
+            assert!(self.sender.stats().remote_window > 0);
+        }
+        // Spreading packets can avoid an outage, delay inversion or queue saturation.
+        if self.sender.settings().pacing_bytes_per_second.is_none() {
+            if !self.case.read_after.is_zero() {
+                assert!(self.closed_window);
+            }
+            self.data.verify_unpaced(&received);
         }
         self.data.verify();
         self.acks.verify();
-        self.data.verify_data(&received);
+        self.data.verify_duplicates(&received);
     }
 
     fn report(&self, name: &str, policy: &str, wall: Duration) {
@@ -304,7 +353,8 @@ impl Simulation {
         println!(
             "{name:21} {policy:5} {goodput:6.2} MiB/s finish={finish:.3?} \
              drops={}/{} overflow={overflow} injected={}/{} fast={} rto={} \
-             dup={} reorder={} wall={cost:.2} ns/B {}{timeouts}",
+             dup={} reorder={} wall={cost:.2} ns/B {}{timeouts} \
+             max_flush_bytes={} sender_updates={}",
             self.data.lost,
             self.acks.lost,
             self.data.injected,
@@ -313,33 +363,36 @@ impl Simulation {
             sent.timeout_retransmissions,
             received.duplicates,
             received.reordered,
-            self.traffic.quantiles()
+            self.traffic.quantiles(),
+            self.max_flush_bytes,
+            self.sender_updates
         );
     }
 }
 
 fn main() -> ExitCode {
     const SAMPLES: usize = 5;
-    let seed = match NetworkSeed::from_env() {
-        Ok(seed) => seed,
+    let config = match NetworkConfig::from_env() {
+        Ok(config) => config,
         Err(error) => {
-            eprintln!(
-                "{} must be an integer in 0..=255 ({error})",
-                NetworkSeed::ENV
-            );
+            eprintln!("{error}");
             return ExitCode::FAILURE;
         }
     };
+    let pacing = match config.pacing_bytes_per_second {
+        Some(rate) => format!("{rate} B/s"),
+        None => "off".to_owned(),
+    };
     println!(
-        "DATA/ACK seeds={}/{}. Drops exclude queue overflow. Block p50/p95/p99 in ms. Median wall cost of {SAMPLES} runs.",
-        seed.data(), seed.acks()
+        "DATA/ACK seeds={}/{}. Drops exclude queue overflow. Block p50/p95/p99 in ms. Median wall cost of {SAMPLES} runs. pacing={pacing}",
+        config.data_seed, config.ack_seed()
     );
     for &(name, case) in Case::CASES {
         for (policy, fast) in [("off", FastResend::Off), ("fast2", FAST)] {
-            let mut warmup = Simulation::new(case, fast, seed);
+            let mut warmup = Simulation::new(case, fast, config);
             warmup.run();
             let mut times =
-                std::array::from_fn::<_, SAMPLES, _>(|_| Simulation::new(case, fast, seed).run());
+                std::array::from_fn::<_, SAMPLES, _>(|_| Simulation::new(case, fast, config).run());
             times.sort_unstable();
             warmup.report(name, policy, times[SAMPLES / 2]);
         }

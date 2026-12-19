@@ -47,6 +47,10 @@ impl Datagram {
         }
     }
 
+    pub(super) fn has_data(&self) -> bool {
+        !self.plans.is_empty()
+    }
+
     pub(super) fn take_plans(&mut self) -> impl Iterator<Item = Transmission> + '_ {
         self.plans.drain(..)
     }

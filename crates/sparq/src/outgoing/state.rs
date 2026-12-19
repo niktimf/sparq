@@ -5,9 +5,8 @@ use super::payload::Payload;
 use sparq_wire::Command;
 use tracing::trace;
 
-use super::batch::{SendBatch, Transmission};
+use super::batch::{Candidate, SendBatch, Transmission};
 use super::congestion::CongestionWindow;
-use super::fragment::Fragment;
 use super::probe::WindowProbe;
 use super::rtt::RttEstimator;
 use super::segment::{Retry, Sent, Timing};
@@ -16,12 +15,6 @@ use super::sender::Sender;
 use crate::settings::{Config, CongestionControl};
 use crate::time::Moment;
 use crate::{SendError, SequenceNumber, Timestamp, WouldBlock};
-
-pub(crate) struct Candidate<'a> {
-    pub(crate) number: SequenceNumber,
-    pub(crate) plan: Transmission,
-    pub(crate) fragment: &'a mut Fragment,
-}
 
 /// Whether a segment reached the transmission limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +52,7 @@ impl Outgoing {
             congestion: CongestionWindow::default(),
             probe: WindowProbe::default(),
             link: Link::Alive,
-            last_policy: config.settings().fast_resend.policy(),
+            last_policy: config.fast_resend().policy(),
             first_transmissions: 0,
             fast_retransmissions: 0,
             timeout_retransmissions: 0,
@@ -120,7 +113,7 @@ impl Outgoing {
         {
             self.rtt.clear_backoff();
         }
-        if let Some(policy) = config.settings().fast_resend.policy() {
+        if let Some(policy) = config.fast_resend().policy() {
             if self.last_policy.is_some_and(|last| last != policy) {
                 self.sender.clear_fast_acks();
             }
@@ -155,7 +148,7 @@ impl Outgoing {
             trace!(sequence_number = number.get(), ?sample, "ack measured");
         }
         self.sender.acknowledge(number);
-        FastAck::new(self.config.settings().fast_resend, number, timestamp)
+        FastAck::new(self.config.fast_resend(), number, timestamp)
     }
 
     pub(crate) fn count_fast_acks(&mut self, ack: FastAck) {
@@ -186,19 +179,33 @@ impl Outgoing {
         self.probe.sent(count, at);
     }
 
-    pub(crate) fn begin_send(&self) -> SendBatch {
+    fn send_window(&self) -> u16 {
         let settings = self.config.settings();
         let limit = settings.send_window.get().min(self.remote_window);
-        let window = match settings.congestion_control {
+        match settings.congestion_control {
             CongestionControl::Enabled => limit.min(self.congestion.segments()),
             CongestionControl::Disabled => limit,
-        };
+        }
+    }
+
+    pub(crate) fn can_send_new(&self) -> bool {
+        self.sender.queued_stats().segments > 0 && self.sender.flight_size() < self.send_window()
+    }
+
+    pub(crate) fn retry_due(&self, number: SequenceNumber, now: Moment) -> bool {
+        let resend = self.config.fast_resend();
+        self.sender
+            .waiting_for_ack(number)
+            .is_some_and(|segment| segment.due(now, resend).is_some())
+    }
+
+    pub(crate) fn begin_send(&self) -> SendBatch {
         let timing = Timing {
             timeout: self.rtt.base(&self.config),
             minimum: self.config.minimum_timeout(),
             delays: self.config.delays(),
         };
-        SendBatch::new(timing, window)
+        SendBatch::new(timing, self.send_window())
     }
 
     pub(crate) fn next_due(
@@ -207,33 +214,8 @@ impl Outgoing {
         now: Moment,
         queued: u16,
     ) -> Option<Candidate<'_>> {
-        if let Some(start) = batch.cursor {
-            let resend = self.config.settings().fast_resend;
-            let plan = self.sender.find_map_from(start, |index, segment| {
-                let reason = segment.due(now, resend)?;
-                Some(Transmission::Repeat { index, reason })
-            });
-            if let Some(plan @ Transmission::Repeat { index, .. }) = plan {
-                let segment = self.sender.get_mut(index)?;
-                let number = segment.sequence_number();
-                return Some(Candidate {
-                    plan,
-                    number,
-                    fragment: &mut segment.fragment,
-                });
-            }
-            batch.cursor = None;
-        }
-        let room = batch.window.saturating_sub(self.sender.flight_size());
-        if queued >= room {
-            return None;
-        }
-        let (number, fragment) = self.sender.queued(queued)?;
-        Some(Candidate {
-            plan: Transmission::First,
-            number,
-            fragment,
-        })
+        let resend = self.config.fast_resend();
+        batch.next_due(&mut self.sender, now, queued, resend)
     }
 
     pub(crate) fn packet(&self, plan: Transmission) -> &[u8] {

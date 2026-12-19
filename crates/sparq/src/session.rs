@@ -3,6 +3,7 @@
 mod datagram;
 mod flush;
 mod input;
+mod pacer;
 mod state;
 
 pub use flush::Flush;

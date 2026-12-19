@@ -36,6 +36,13 @@ impl<'a> Flush<'a> {
     pub(super) fn after(session: &'a mut Session, tick: Tick) -> Self {
         match tick {
             Tick::Flush => Self::full(session),
+            Tick::Wait
+                if session
+                    .paced_update()
+                    .is_some_and(|at| session.clock.now() >= at) =>
+            {
+                Self::full(session)
+            }
             Tick::Wait => Self::start(session, Scope::Empty),
         }
     }
@@ -72,6 +79,8 @@ impl<'a> Flush<'a> {
     }
 
     /// The same bytes remain available until the next successful write.
+    /// With pacing, `None` may end a burst while data is still queued.
+    /// Ask the session for its next update after dropping this flush.
     pub fn datagram(&self) -> Option<&[u8]> {
         let bytes = self.session.datagram.bytes(&self.session.outgoing);
         if bytes.is_empty() {
@@ -86,9 +95,9 @@ impl<'a> Flush<'a> {
     /// The next datagram uses this instant for its timestamp. Peer delivery
     /// still requires an ACK. After the last datagram this has no effect.
     pub fn advance(&mut self, sent_at: Instant) {
-        if self.datagram().is_none() {
+        let Some(len) = self.datagram().map(<[u8]>::len) else {
             return;
-        }
+        };
         let session = &mut self.session;
         let timestamp = session.clock.timestamp();
         session.clock.observe(sent_at);
@@ -97,6 +106,11 @@ impl<'a> Flush<'a> {
             session.receiver.sent_acks(self.acks);
         }
         if let Scope::Full { batch, probes, .. } = &mut self.scope {
+            if let Some(rate) = session.outgoing.config().pacing_rate() {
+                if session.datagram.has_data() {
+                    session.pacer.sent(at, len, rate);
+                }
+            }
             session.outgoing.probes_sent(*probes, at);
             *probes = 0;
             let sent = Sent { at, timestamp };
@@ -149,6 +163,9 @@ impl<'a> Flush<'a> {
         }
         let mut queued = 0;
         let now = session.clock.now();
+        if !session.pacer.admit(now, &mut session.outgoing, batch) {
+            return;
+        }
         while session.datagram.has_room() {
             let Some(candidate) = session.outgoing.next_due(batch, now, queued) else {
                 break;

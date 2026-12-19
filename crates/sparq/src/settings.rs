@@ -50,6 +50,11 @@ pub struct Settings {
     pub minimum_timeout: Option<Duration>,
     pub fast_resend: FastResend,
     pub congestion_control: CongestionControl,
+    /// Optional byte rate for datagrams containing data, including headers and
+    /// retransmissions. ACK and control-only datagrams are exempt. The final
+    /// datagram may exceed the four-millisecond burst budget. Idle time earns
+    /// no credit. Changing the rate clears outstanding pacing delay.
+    pub pacing_bytes_per_second: Option<NonZeroU32>,
 }
 
 impl Default for Settings {
@@ -70,7 +75,30 @@ impl Default for Settings {
             minimum_timeout: None,
             fast_resend: FastResend::default(),
             congestion_control: CongestionControl::default(),
+            pacing_bytes_per_second: None,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BytesPerSecond(NonZeroU32);
+
+impl From<NonZeroU32> for BytesPerSecond {
+    fn from(rate: NonZeroU32) -> Self {
+        Self(rate)
+    }
+}
+
+impl BytesPerSecond {
+    pub(crate) fn transmission_time(self, bytes: usize) -> Duration {
+        const NANOS_PER_SECOND: u64 = 1_000_000_000;
+        // Even the largest validated MTU (u32::MAX plus a header) fits
+        // after scaling in u64, including on 32-bit hosts.
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let nanos = bytes
+            .saturating_mul(NANOS_PER_SECOND)
+            .div_ceil(u64::from(self.0.get()));
+        Duration::from_nanos(nanos)
     }
 }
 
@@ -88,6 +116,14 @@ impl Config {
     pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(60);
     pub(crate) fn settings(&self) -> Settings {
         self.raw
+    }
+
+    pub(crate) fn fast_resend(&self) -> FastResend {
+        self.raw.fast_resend
+    }
+
+    pub(crate) fn pacing_rate(&self) -> Option<BytesPerSecond> {
+        self.raw.pacing_bytes_per_second.map(BytesPerSecond::from)
     }
 
     pub(crate) fn mtu(&self) -> Mtu {

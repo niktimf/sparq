@@ -242,12 +242,16 @@ impl Path {
         }
     }
 
-    pub(super) fn send(&mut self, now: Instant, mut flush: Flush<'_>) {
-        while let Some(packet) = flush.datagram() {
+    pub(super) fn send(&mut self, now: Instant, mut flush: Flush<'_>) -> usize {
+        std::iter::from_fn(|| {
+            let packet = flush.datagram()?;
+            let len = packet.len();
             self.enqueue(now, packet);
             // A full carrier reports a successful send even when it drops the packet.
             flush.advance(now);
-        }
+            Some(len)
+        })
+        .sum::<usize>()
     }
 
     fn enqueue(&mut self, now: Instant, packet: &[u8]) {
@@ -297,7 +301,7 @@ impl Path {
         }
     }
 
-    pub(super) fn verify_data(&self, received: &Stats) {
+    pub(super) fn verify_unpaced(&self, received: &Stats) {
         if matches!(self.channel.loss, Loss::Blackout) {
             assert!(self.lost > 0);
         }
@@ -307,6 +311,9 @@ impl Path {
         if matches!(self.channel.delay, Delay::LateFirst | Delay::LateBatch) {
             assert!(received.reordered > 0);
         }
+    }
+
+    pub(super) fn verify_duplicates(&self, received: &Stats) {
         if self.channel.duplicate_percent > 0 {
             assert!(self.injected > 0);
             assert!(received.duplicates > 0);

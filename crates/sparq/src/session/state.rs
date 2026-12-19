@@ -3,10 +3,11 @@ use std::time::Instant;
 use super::datagram::Datagram;
 use super::flush::Flush;
 use super::input::{Input, Segments};
+use super::pacer::Pacer;
 use crate::incoming::Receiver;
 use crate::outgoing::{Outgoing, Payload};
 use crate::settings::{Config, Mode, Settings};
-use crate::time::Clock;
+use crate::time::{Clock, Moment};
 use crate::{
     ConfigError, ConversationId, InputError, ReceiveError, SendError, SequenceNumber, WouldBlock,
 };
@@ -15,6 +16,7 @@ use crate::{
 pub(crate) struct Session {
     conversation_id: ConversationId,
     pub(super) clock: Clock,
+    pub(super) pacer: Pacer,
     pub(super) outgoing: Outgoing,
     pub(super) receiver: Receiver,
     pub(super) datagram: Datagram,
@@ -35,6 +37,7 @@ impl Session {
         Ok(Self {
             conversation_id,
             clock,
+            pacer: Pacer::default(),
             outgoing,
             receiver,
             datagram,
@@ -82,8 +85,12 @@ impl Session {
         }
         self.clock.observe(now);
         self.clock.set_interval(settings.interval);
+        if config.pacing_rate() != self.outgoing.config().pacing_rate() {
+            self.pacer = Pacer::default();
+        }
         self.datagram.set_mtu(config.mtu());
         self.outgoing.apply(config);
+        self.pacer.refresh(self.clock.now(), &mut self.outgoing);
         let full = self.receiver.is_full();
         self.receiver.set_window(settings.receive_window.get());
         self.report_reopened(full);
@@ -148,9 +155,20 @@ impl Session {
                 limit,
             });
         }
-        let mut segments = Segments::try_from(buf)?;
-        let mss = self.mss();
+        let segments = Segments::try_from(buf)?;
         self.clock.observe(now);
+        let result = self.apply_segments(segments, mode);
+        // ACKs before a malformed segment remain effective.
+        self.pacer.refresh(self.clock.now(), &mut self.outgoing);
+        result
+    }
+
+    fn apply_segments(
+        &mut self,
+        mut segments: Segments<'_>,
+        mode: Mode,
+    ) -> Result<usize, InputError> {
+        let mss = self.mss();
         let mut input = Input::new(&mut self.outgoing, &mut self.receiver, &self.clock);
         while let Some(segment) = segments.next_segment(self.conversation_id, mode)? {
             input.apply(segment);
@@ -175,7 +193,11 @@ impl Session {
     }
 
     pub(crate) fn next_update_at(&self, now: Instant) -> Instant {
-        self.clock.next_update_at(now)
+        self.clock.next_update_at(now, self.paced_update())
+    }
+
+    pub(super) fn paced_update(&self) -> Option<Moment> {
+        self.pacer.deferred_until(&self.outgoing)
     }
 }
 

@@ -8,6 +8,7 @@ mod fragmentation;
 mod input;
 mod interop;
 mod limits;
+mod pacing;
 mod rtt;
 mod settings;
 mod stats;

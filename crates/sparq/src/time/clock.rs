@@ -52,10 +52,11 @@ impl Clock {
         self.next = self.next.min(self.now().after(interval));
     }
 
-    pub(crate) fn next_update_at(&self, now: Instant) -> Instant {
+    pub(crate) fn next_update_at(&self, now: Instant, extra: Option<Moment>) -> Instant {
         let now = now.max(self.last);
         let at = Moment::START.after(now.duration_since(self.origin));
-        let delay = self.next.since(at);
+        let next = extra.map_or(self.next, |deadline| self.next.min(deadline));
+        let delay = next.since(at);
         now.checked_add(delay).unwrap_or(now)
     }
 

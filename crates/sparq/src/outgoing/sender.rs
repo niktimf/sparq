@@ -100,6 +100,10 @@ impl Sender {
         self.flight.len() - index.next().0
     }
 
+    pub(super) fn waiting_for_ack(&self, number: SequenceNumber) -> Option<&OutgoingSegment> {
+        self.flight.get(self.position(number)?)
+    }
+
     pub(super) fn queued(&mut self, offset: u16) -> Option<(SequenceNumber, &mut Fragment)> {
         let sequence_number = self.next.advance(offset);
         let fragment = self.queue.get_mut(usize::from(offset))?;
@@ -245,8 +249,7 @@ impl Sender {
         echo: Timestamp,
         now: crate::time::Moment,
     ) -> Option<std::time::Duration> {
-        let index = self.position(number)?;
-        self.flight.get(index)?.sample(echo, now)
+        self.waiting_for_ack(number)?.sample(echo, now)
     }
 
     pub(super) fn count_fast_acks(&mut self, ack: FastAck) {

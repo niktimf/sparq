@@ -14,8 +14,8 @@ mod sender;
 mod state;
 
 pub(crate) use ack::FastAck;
-pub(crate) use batch::{SendBatch, Transmission};
+pub(crate) use batch::{Candidate, SendBatch, Transmission};
 
 pub(crate) use payload::Payload;
 pub(crate) use segment::Sent;
-pub(crate) use state::{Candidate, Outgoing};
+pub(crate) use state::Outgoing;
