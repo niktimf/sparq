@@ -186,7 +186,7 @@ fn three_full_segments_reach_the_peer_once_after_the_first_write_fails() {
     // У сегмента 1 таймер уже запущен к моменту отказа записи сегмента 0.
     let immediate = packets.take();
     assert!(let [first, third] = immediate.as_slice());
-    assert!([get_sn(first), get_sn(third)] == [0, 2]);
+    assert!([get_sn(first).get(), get_sn(third).get()] == [0, 2]);
     for packet in immediate {
         bob.input(&packet).unwrap();
     }
@@ -198,7 +198,7 @@ fn three_full_segments_reach_the_peer_once_after_the_first_write_fails() {
 
     alice.update(200).unwrap();
     let retry = one_packet(&packets);
-    assert!(get_sn(&retry) == 1);
+    assert!(get_sn(&retry).get() == 1);
     bob.input(&retry).unwrap();
     expect_message(&mut bob, &message);
     expect_empty(&mut bob);
@@ -293,7 +293,7 @@ mod asynchronous {
         drop(sut);
         let mut retry = Vec::new();
         ready(reader.read_to_end(&mut retry)).unwrap();
-        assert!(get_sn(&retry) == 2);
+        assert!(get_sn(&retry).get() == 2);
         assert!(&retry[KCP_OVERHEAD..] == [b'C'; 26]);
     }
 
@@ -362,7 +362,7 @@ mod asynchronous {
                     (
                         now,
                         packet[4],
-                        get_sn(&packet),
+                        get_sn(&packet).get(),
                         packet[KCP_OVERHEAD..].to_vec(),
                     )
                 })

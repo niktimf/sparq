@@ -74,7 +74,7 @@ fn a_large_fast_resend_threshold_keeps_the_send_window_full_without_exceeding_it
     assert!(numbers(&out, PUSH) == [1, 2]);
 
     let mut ack = Segment::ack(2, 40);
-    ack.una = 1;
+    ack.next_expected_sequence_number = 1;
     let duplicate = ack.encode();
     for _ in 0..threshold {
         sut.input(&duplicate).unwrap();

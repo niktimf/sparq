@@ -7,7 +7,6 @@
 mod error;
 mod incoming;
 mod outgoing;
-mod serial;
 mod session;
 mod settings;
 mod time;
@@ -16,4 +15,4 @@ pub use error::{Error, KcpResult};
 pub use session::{Flush, Session};
 pub use settings::{CongestionControl, FastResend, Latency, Settings};
 pub use sparq_wire as wire;
-pub use sparq_wire::ConversationId;
+pub use sparq_wire::{ConversationId, SequenceNumber, Timestamp};

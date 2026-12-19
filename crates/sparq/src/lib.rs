@@ -13,7 +13,9 @@ pub mod prelude {
 pub use error::Error;
 pub use kcp::Kcp;
 pub use sparq_core::wire::{get_conv, get_sn, set_conv, KCP_OVERHEAD};
-pub use sparq_core::{CongestionControl, ConversationId, FastResend, Latency, Settings};
+pub use sparq_core::{
+    CongestionControl, ConversationId, FastResend, Latency, SequenceNumber, Settings, Timestamp,
+};
 
 /// KCP result
 pub type KcpResult<T> = Result<T, Error>;

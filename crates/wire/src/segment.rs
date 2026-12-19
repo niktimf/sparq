@@ -1,6 +1,6 @@
 use bytes::{Buf, BufMut, BytesMut};
 
-use crate::{Command, ConversationId, DecodeError, EncodeError};
+use crate::{Command, ConversationId, DecodeError, EncodeError, SequenceNumber, Timestamp};
 
 /// Size of the fixed KCP header in bytes.
 pub const KCP_OVERHEAD: usize = 24;
@@ -9,19 +9,19 @@ pub const KCP_OVERHEAD: usize = 24;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header {
     /// Conversation ID shared by both endpoints.
-    pub conv: ConversationId,
+    pub conversation_id: ConversationId,
     /// Operation carried by this segment.
-    pub cmd: Command,
+    pub command: Command,
     /// Number of fragments following this one in the same message.
-    pub frg: u8,
+    pub fragments_remaining: u8,
     /// Available receive window in segments.
-    pub wnd: u16,
+    pub receive_window: u16,
     /// Send timestamp in milliseconds, echoed by the acknowledgement.
-    pub ts: u32,
+    pub timestamp: Timestamp,
     /// Sequence number of the sent or acknowledged fragment.
-    pub sn: u32,
+    pub sequence_number: SequenceNumber,
     /// Next sequence number expected from the peer.
-    pub una: u32,
+    pub next_expected_sequence_number: SequenceNumber,
 }
 
 impl Header {
@@ -34,13 +34,13 @@ impl Header {
         let len = u32::try_from(payload_len).map_err(|_| EncodeError(payload_len))?;
         let mut bytes = [0; KCP_OVERHEAD];
         let mut out = &mut bytes[..];
-        out.put_u32_le(self.conv.get());
-        out.put_u8(u8::from(self.cmd));
-        out.put_u8(self.frg);
-        out.put_u16_le(self.wnd);
-        out.put_u32_le(self.ts);
-        out.put_u32_le(self.sn);
-        out.put_u32_le(self.una);
+        out.put_u32_le(self.conversation_id.get());
+        out.put_u8(u8::from(self.command));
+        out.put_u8(self.fragments_remaining);
+        out.put_u16_le(self.receive_window);
+        out.put_u32_le(self.timestamp.as_millis());
+        out.put_u32_le(self.sequence_number.get());
+        out.put_u32_le(self.next_expected_sequence_number.get());
         out.put_u32_le(len);
         Ok(bytes)
     }
@@ -96,13 +96,13 @@ pub fn decode(mut input: &[u8]) -> Result<(Segment<'_>, &[u8]), DecodeError> {
         return Err(DecodeError::TruncatedHeader { len: input.len() });
     }
 
-    let conv = ConversationId::from(input.get_u32_le());
-    let cmd = input.get_u8();
-    let frg = input.get_u8();
-    let wnd = input.get_u16_le();
-    let ts = input.get_u32_le();
-    let sn = input.get_u32_le();
-    let una = input.get_u32_le();
+    let conversation_id = ConversationId::from(input.get_u32_le());
+    let command = input.get_u8();
+    let fragments_remaining = input.get_u8();
+    let receive_window = input.get_u16_le();
+    let timestamp = Timestamp::from_millis(input.get_u32_le());
+    let sequence_number = SequenceNumber::from(input.get_u32_le());
+    let next_expected_sequence_number = SequenceNumber::from(input.get_u32_le());
     let len = input.get_u32_le() as usize;
 
     let (payload, rest) = input
@@ -111,15 +111,15 @@ pub fn decode(mut input: &[u8]) -> Result<(Segment<'_>, &[u8]), DecodeError> {
             declared: len,
             available: input.len(),
         })?;
-    let cmd = Command::try_from(cmd)?;
+    let command = Command::try_from(command)?;
     let header = Header {
-        conv,
-        cmd,
-        frg,
-        wnd,
-        ts,
-        sn,
-        una,
+        conversation_id,
+        command,
+        fragments_remaining,
+        receive_window,
+        timestamp,
+        sequence_number,
+        next_expected_sequence_number,
     };
     Ok((Segment { header, payload }, rest))
 }

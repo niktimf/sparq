@@ -8,9 +8,8 @@ use tracing::trace;
 use super::fragment::Fragment;
 use super::segment::OutgoingSegment;
 use crate::incoming::Receiver;
-use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::Mode;
-use crate::{Error, KcpResult};
+use crate::{Error, KcpResult, SequenceNumber, Timestamp};
 
 /// Queues outgoing data and tracks segments until the peer acknowledges
 /// them.
@@ -248,8 +247,8 @@ mod tests {
     use rstest::rstest;
 
     use super::Sender;
-    use crate::serial::SequenceNumber;
     use crate::settings::Mode;
+    use crate::SequenceNumber;
 
     const MSS: usize = 100;
     const WINDOW: u16 = 32;

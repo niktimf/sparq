@@ -3,7 +3,10 @@ use std::time::Duration;
 use assert2::assert;
 use bytes::BytesMut;
 use sparq_core::wire::{Command, ConversationId, Header, Segment};
-use sparq_core::{CongestionControl, Error, FastResend, Flush, Latency, Session, Settings};
+use sparq_core::{
+    CongestionControl, Error, FastResend, Flush, Latency, SequenceNumber, Session, Settings,
+    Timestamp,
+};
 
 /// Low latency, flushes every 20 ms, no fast resend and no congestion
 /// window.
@@ -16,18 +19,18 @@ pub(crate) fn low_latency() -> Settings {
     }
 }
 
-pub(crate) fn packet(wnd: u16, headers: &[(Command, u32, u32)]) -> Vec<u8> {
+pub(crate) fn packet(receive_window: u16, headers: &[(Command, u32, u32)]) -> Vec<u8> {
     let mut bytes = BytesMut::new();
-    for &(cmd, sn, ts) in headers {
+    for &(command, sequence_number, timestamp) in headers {
         Segment {
             header: Header {
-                conv: ConversationId::new(7),
-                cmd,
-                frg: 0,
-                wnd,
-                ts,
-                sn,
-                una: 0,
+                conversation_id: ConversationId::new(7),
+                command,
+                fragments_remaining: 0,
+                receive_window,
+                timestamp: Timestamp::from_millis(timestamp),
+                sequence_number: SequenceNumber::from(sequence_number),
+                next_expected_sequence_number: SequenceNumber::from(0),
             },
             payload: &[],
         }

@@ -3,7 +3,10 @@ use bytes::BytesMut;
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_assert_eq, prop_oneof, proptest, Just};
 use rstest::rstest;
-use sparq_wire::{decode, Command, ConversationId, DecodeError, Header, Segment};
+use sparq_wire::{
+    decode, get_sn, Command, ConversationId, DecodeError, Header, Segment, SequenceNumber,
+    Timestamp,
+};
 
 // Заголовок KCP и три байта данных в порядке полей ikcp.c.
 const PUSH: &[u8] = &[
@@ -13,13 +16,13 @@ const PUSH: &[u8] = &[
 fn push() -> Segment<'static> {
     Segment {
         header: Header {
-            conv: ConversationId::new(0x0403_0201),
-            cmd: Command::Push,
-            frg: 5,
-            wnd: 0x0706,
-            ts: 0x0b0a_0908,
-            sn: 0x0f0e_0d0c,
-            una: 0x1312_1110,
+            conversation_id: ConversationId::new(0x0403_0201),
+            command: Command::Push,
+            fragments_remaining: 5,
+            receive_window: 0x0706,
+            timestamp: Timestamp::from_millis(0x0b0a_0908),
+            sequence_number: SequenceNumber::from(0x0f0e_0d0c),
+            next_expected_sequence_number: SequenceNumber::from(0x1312_1110),
         },
         payload: &[20, 21, 22],
     }
@@ -79,13 +82,13 @@ fn the_first_segment_borrows_its_payload_and_leaves_the_next_segment_untouched()
 #[case::ack(82, Command::Ack)]
 #[case::window_ask(83, Command::Wask)]
 #[case::window_tell(84, Command::Wins)]
-fn a_header_without_payload_is_a_complete_segment(#[case] code: u8, #[case] cmd: Command) {
+fn a_header_without_payload_is_a_complete_segment(#[case] code: u8, #[case] command: Command) {
     let mut header = [0; 24];
     header[4] = code;
 
     let (segment, rest) = decode(&header).unwrap();
 
-    check!(segment.header.cmd == cmd);
+    check!(segment.header.command == command);
     check!(segment.payload.is_empty());
     check!(rest.is_empty());
 }
@@ -98,6 +101,26 @@ fn an_incomplete_header_reports_the_input_size(#[case] size: usize) {
 
     assert!(let Err(DecodeError::TruncatedHeader { len: actual }) = result);
     assert!(actual == size);
+}
+
+#[test]
+#[should_panic]
+fn reading_the_sequence_number_requires_the_last_header_byte() {
+    get_sn(&PUSH[..23]);
+}
+
+#[rstest]
+#[case::header_only(24)]
+#[case::one_extra_byte(25)]
+fn the_sequence_number_is_available_despite_an_unknown_command_and_missing_data(
+    #[case] len: usize,
+) {
+    let mut bytes = PUSH[..len].to_vec();
+    bytes[4] = 0;
+
+    let number = get_sn(&bytes);
+
+    assert!(number == SequenceNumber::from(0x0f0e_0d0c));
 }
 
 #[rstest]
@@ -130,21 +153,28 @@ fn an_unsupported_command_reports_its_original_byte(#[case] code: u8) {
 proptest! {
     #[test]
     fn every_segment_round_trips_without_consuming_the_suffix(
-        conv in any::<u32>(),
-        cmd in prop_oneof![
+        conversation_id in any::<u32>(),
+        command in prop_oneof![
             Just(Command::Push), Just(Command::Ack), Just(Command::Wask), Just(Command::Wins),
         ],
-        frg in any::<u8>(),
-        wnd in any::<u16>(),
-        ts in any::<u32>(),
-        sn in any::<u32>(),
-        una in any::<u32>(),
+        fragments_remaining in any::<u8>(),
+        receive_window in any::<u16>(),
+        timestamp in any::<u32>(),
+        sequence_number in any::<u32>(),
+        next_expected_sequence_number in any::<u32>(),
         payload in vec(any::<u8>(), 0..=512),
         suffix in vec(any::<u8>(), 0..=32),
     ) {
-        let conv = ConversationId::new(conv);
         let segment = Segment {
-            header: Header { conv, cmd, frg, wnd, ts, sn, una },
+            header: Header {
+                conversation_id: ConversationId::new(conversation_id),
+                command,
+                fragments_remaining,
+                receive_window,
+                timestamp: Timestamp::from_millis(timestamp),
+                sequence_number: SequenceNumber::from(sequence_number),
+                next_expected_sequence_number: SequenceNumber::from(next_expected_sequence_number),
+            },
             payload: &payload,
         };
         let mut datagram = BytesMut::new();

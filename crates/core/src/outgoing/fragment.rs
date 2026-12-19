@@ -1,8 +1,7 @@
 use bytes::BytesMut;
 use sparq_wire::{Header, KCP_OVERHEAD};
 
-use crate::serial::SequenceNumber;
-use crate::KcpResult;
+use crate::{KcpResult, SequenceNumber};
 
 /// A queued fragment gets its sequence number on entering the send window.
 pub(super) struct Fragment<N = ()> {

@@ -23,10 +23,15 @@ sparq = { git = "https://github.com/niktimf/sparq", features = ["fastack-conserv
 `conversation_id()` возвращает этот ID на протяжении всей сессии.
 Для другого ID создайте новую сессию.
 
-В заголовке `Header.conv` и функциях `get_conv` и `set_conv` используется
-тот же тип `ConversationId`. Если нужен исходный `u32`, вызовите
-`id.get()`. Функция `set_conv` меняет ID только в первом сегменте
-датаграммы.
+Поле `Header.conversation_id` и функции `get_conv` и `set_conv` используют
+тот же тип `ConversationId`. Функция `set_conv` меняет ID только в первом
+сегменте датаграммы.
+
+В [заголовке KCP](docs/design/header.md) поля `sequence_number` и
+`next_expected_sequence_number` имеют тип `SequenceNumber`. Функция
+`get_sn` возвращает номер первого сегмента. Чтобы получить `u32`,
+вызовите `get_sn(packet).get()`. Время в поле `timestamp` хранится как
+`Timestamp`. Метод `as_millis()` возвращает его в миллисекундах.
 
 - Вызовите `send`, чтобы поставить данные в очередь на отправку.
   В потоковом режиме проверяйте число принятых байтов. Если `send`

@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use super::millis::whole_millis;
 use super::moment::Moment;
-use crate::serial::Timestamp;
+use crate::Timestamp;
 
 /// A reading of the caller's clock.
 #[derive(Clone, Copy, Debug)]
@@ -87,7 +87,10 @@ impl Clock {
     pub(crate) fn timestamp(&self) -> Timestamp {
         match self.anchor {
             Anchor::BeforeFirstUpdate => Timestamp::default(),
-            Anchor::Running { now, base, .. } => Timestamp::of(now, base),
+            Anchor::Running { now, base, .. } => {
+                let millis = base.as_millis().wrapping_add(now.wrapped_millis());
+                Timestamp::from_millis(millis)
+            }
         }
     }
 

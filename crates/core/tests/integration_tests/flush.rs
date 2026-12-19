@@ -5,7 +5,7 @@ use sparq_core::wire::Command::{self, Ack, Push, Wask, Wins};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use sparq_core::{ConversationId, Error, Session};
+use sparq_core::{ConversationId, Error, SequenceNumber, Session, Timestamp};
 
 use crate::support::{drain, low_latency, packet};
 
@@ -65,8 +65,10 @@ fn increasing_the_mtu_keeps_a_buffered_ack_and_fits_the_next_message() {
     assert!(let [data] = packets.as_slice());
     let (ack, rest) = decode(data).unwrap();
     let (push, tail) = decode(rest).unwrap();
-    check!((ack.header.cmd, ack.header.sn, ack.header.ts) == (Ack, 1, 11));
-    check!(push.header.cmd == Push);
+    check!(ack.header.command == Ack);
+    check!(ack.header.sequence_number == SequenceNumber::from(1));
+    check!(ack.header.timestamp == Timestamp::from_millis(11));
+    check!(push.header.command == Push);
     check!(push.payload == [42; 2000]);
     check!(tail.is_empty());
 }
@@ -84,8 +86,10 @@ fn a_full_receive_queue_acks_the_next_segment_but_una_waits_for_a_read() {
 
     assert!(let [data] = packets.as_slice());
     let (ack, tail) = decode(data).unwrap();
-    check!((ack.header.cmd, ack.header.sn) == (Ack, 128));
-    check!((ack.header.wnd, ack.header.una) == (0, 128));
+    check!(ack.header.command == Ack);
+    check!(ack.header.sequence_number == SequenceNumber::from(128));
+    check!(ack.header.receive_window == 0);
+    check!(ack.header.next_expected_sequence_number == SequenceNumber::from(128));
     check!(tail.is_empty());
 
     assert!(sut.recv(&mut []).unwrap() == 0);
@@ -94,8 +98,9 @@ fn a_full_receive_queue_acks_the_next_segment_but_una_waits_for_a_read() {
 
     assert!(let [reply] = replies.as_slice());
     let (report, tail) = decode(reply).unwrap();
-    check!(report.header.cmd == Wins);
-    check!((report.header.wnd, report.header.una) == (0, 129));
+    check!(report.header.command == Wins);
+    check!(report.header.receive_window == 0);
+    check!(report.header.next_expected_sequence_number == SequenceNumber::from(129));
     check!(tail.is_empty());
 }
 
@@ -113,9 +118,10 @@ fn a_larger_receive_window_takes_the_waiting_segment_at_once() {
     let replies = drain(sut.flush().unwrap());
     assert!(let [reply] = replies.as_slice());
     let (report, tail) = decode(reply).unwrap();
-    check!(report.header.cmd == Wins);
+    check!(report.header.command == Wins);
     // 129 segments wait in a window of 256, and 129 is the next number.
-    check!((report.header.wnd, report.header.una) == (127, 129));
+    check!(report.header.receive_window == 127);
+    check!(report.header.next_expected_sequence_number == SequenceNumber::from(129));
     check!(tail.is_empty());
 }
 
@@ -244,7 +250,7 @@ fn a_larger_mtu_fits_the_cancelled_datagram_and_its_timed_retry_together() {
     assert!(let Some(rest) = data.strip_prefix(pending.as_slice()));
     let (retry, tail) = decode(rest).unwrap();
     let (mut expected, _) = decode(&pending).unwrap();
-    expected.header.ts = 200;
+    expected.header.timestamp = Timestamp::from_millis(200);
     check!(retry == expected);
     check!(tail.is_empty());
 }
@@ -270,8 +276,11 @@ fn retrying_a_full_stream_segment_refreshes_only_the_header(#[case] write_size: 
     assert!(let [retry] = retries.as_slice());
     let (segment, tail) = decode(retry).unwrap();
     let header = segment.header;
-    check!((header.cmd, header.sn, header.ts) == (Push, 0, 200));
-    check!((header.wnd, header.una) == (127, 1));
+    check!(header.command == Push);
+    check!(header.sequence_number == SequenceNumber::from(0));
+    check!(header.timestamp == Timestamp::from_millis(200));
+    check!(header.receive_window == 127);
+    check!(header.next_expected_sequence_number == SequenceNumber::from(1));
     check!(segment.payload == b"abcdefghijklmnopqrstuvwxyz");
     check!(tail.is_empty());
 }

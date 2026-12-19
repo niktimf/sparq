@@ -9,10 +9,9 @@ use super::flush::Flush;
 use super::input::{Input, Segments};
 use crate::incoming::Receiver;
 use crate::outgoing::Outgoing;
-use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::{FastResend, Mode, Settings};
 use crate::time::{ceil_millis, Clock, Reading};
-use crate::{ConversationId, KcpResult};
+use crate::{ConversationId, KcpResult, SequenceNumber, Timestamp};
 
 /// KCP state for a single conversation.
 ///
@@ -355,9 +354,11 @@ mod tests {
 
     use crate::incoming::Receiver;
     use crate::outgoing::Outgoing;
-    use crate::serial::SequenceNumber;
     use crate::wire::get_sn;
-    use crate::{CongestionControl, ConversationId, FastResend, Flush, Latency, Session, Settings};
+    use crate::{
+        CongestionControl, ConversationId, FastResend, Flush, Latency, SequenceNumber, Session,
+        Settings,
+    };
 
     const FIRST: u32 = u32::MAX - 1;
 
@@ -371,7 +372,7 @@ mod tests {
     }
 
     // Each full-sized PUSH occupies a separate datagram.
-    fn numbers(packets: &[Vec<u8>]) -> Vec<u32> {
+    fn numbers(packets: &[Vec<u8>]) -> Vec<SequenceNumber> {
         packets.iter().map(|packet| get_sn(packet)).collect()
     }
 
@@ -399,7 +400,7 @@ mod tests {
         peer.receiver = Receiver::new(first, peer.receive_window());
         sut.send(&vec![0; 4 * sut.mss()]).unwrap();
         let packets = take_packets(sut.update(0).unwrap());
-        assert!(numbers(&packets) == [FIRST, u32::MAX, 0, 1]);
+        assert!(numbers(&packets) == [FIRST, u32::MAX, 0, 1].map(SequenceNumber::from));
         peer.input(&packets[delivered]).unwrap();
         let replies = take_packets(peer.update(0).unwrap());
         assert!(let [ack] = replies.as_slice());
@@ -408,6 +409,6 @@ mod tests {
         let retries = take_packets(sut.update(200).unwrap());
 
         check!(sut.pending_segments() == 3);
-        check!(numbers(&retries) == expected);
+        check!(numbers(&retries) == expected.map(SequenceNumber::from));
     }
 }

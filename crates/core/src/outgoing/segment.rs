@@ -6,10 +6,9 @@ use sparq_wire::{Command, Header, Segment};
 
 use super::fragment::Fragment;
 use super::rtt::RttEstimator;
-use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::{FastResend, Latency};
 use crate::time::Moment;
-use crate::{ConversationId, KcpResult};
+use crate::{ConversationId, KcpResult, SequenceNumber, Timestamp};
 
 /// Why a segment goes out in the current flush.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,13 +109,13 @@ impl OutgoingSegment {
     /// [`Self::prepare`] in that flush.
     fn header(&self, stamp: &Stamp) -> Header {
         Header {
-            conv: stamp.conv,
-            cmd: Command::Push,
-            frg: self.fragment.remaining,
-            wnd: stamp.window,
-            ts: stamp.ts.as_millis(),
-            sn: self.fragment.sn.get(),
-            una: stamp.una.get(),
+            conversation_id: stamp.conv,
+            command: Command::Push,
+            fragments_remaining: self.fragment.remaining,
+            receive_window: stamp.window,
+            timestamp: stamp.ts,
+            sequence_number: self.fragment.sn,
+            next_expected_sequence_number: stamp.una,
         }
     }
 

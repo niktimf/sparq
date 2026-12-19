@@ -5,10 +5,9 @@ use tracing::trace;
 
 use crate::incoming::Receiver;
 use crate::outgoing::Outgoing;
-use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::FastResend;
 use crate::time::Clock;
-use crate::{ConversationId, Error, KcpResult};
+use crate::{ConversationId, Error, KcpResult, SequenceNumber, Timestamp};
 
 /// The ACK of a datagram that drives fast resends of earlier segments.
 #[derive(Clone, Copy, Debug)]
@@ -109,25 +108,25 @@ impl<'s> Input<'s> {
     pub(super) fn apply(&mut self, segment: Segment<'_>) {
         let header = segment.header;
         self.outgoing
-            .on_segment(header.wnd, SequenceNumber::from(header.una));
+            .on_segment(header.receive_window, header.next_expected_sequence_number);
 
-        let sn = SequenceNumber::from(header.sn);
-        let ts = Timestamp::from_millis(header.ts);
-        match header.cmd {
+        let sn = header.sequence_number;
+        let ts = header.timestamp;
+        match header.command {
             Command::Ack => {
                 self.outgoing.acknowledge(sn, ts, self.now, self.interval);
                 let ack = LatestAck { sn, ts };
                 self.latest = Some(self.latest.map_or(ack, |known| known.update(ack)));
             }
             Command::Push => {
-                trace!(sn = header.sn, ts = header.ts, "push received");
+                trace!(sn = sn.get(), ts = ts.as_millis(), "push received");
                 self.receiver.accept(segment);
             }
             Command::Wask => {
                 trace!("window query received");
                 self.outgoing.tell_window();
             }
-            Command::Wins => trace!(window = header.wnd, "window report received"),
+            Command::Wins => trace!(window = header.receive_window, "window report received"),
         }
     }
 

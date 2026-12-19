@@ -271,7 +271,7 @@ proptest! {
         for segment in segments {
             // Неизвестная команда тоже не должна останавливать таймер.
             if let Err(error) = sut.input(&segment.encode()) {
-                prop_assert!(matches!(error, Error::UnknownCommand(cmd) if cmd == segment.cmd));
+                prop_assert!(matches!(error, Error::UnknownCommand(command) if command == segment.command));
             }
         }
 

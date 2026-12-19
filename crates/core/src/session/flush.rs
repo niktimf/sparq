@@ -4,9 +4,8 @@ use super::datagram::Placement;
 use super::state::Session;
 use crate::incoming::PendingAck;
 use crate::outgoing::{SendBatch, Stamp};
-use crate::serial::SequenceNumber;
 use crate::time::Tick;
-use crate::{ConversationId, Error, KcpResult};
+use crate::{ConversationId, Error, KcpResult, SequenceNumber};
 
 /// What every ACK and window probe of one flush carries besides its
 /// command and echo.
@@ -20,16 +19,16 @@ struct Control {
 
 impl Control {
     /// A segment that echoes the number and time of `echo`, or zeros.
-    fn segment(self, cmd: Command, echo: Option<PendingAck>) -> Segment<'static> {
-        let (sn, ts) = echo.map_or((0, 0), |ack| (ack.sn.get(), ack.ts.as_millis()));
+    fn segment(self, command: Command, echo: Option<PendingAck>) -> Segment<'static> {
+        let (sequence_number, timestamp) = echo.map(|ack| (ack.sn, ack.ts)).unwrap_or_default();
         let header = Header {
-            conv: self.conv,
-            cmd,
-            frg: 0,
-            wnd: self.window,
-            ts,
-            sn,
-            una: self.una.get(),
+            conversation_id: self.conv,
+            command,
+            fragments_remaining: 0,
+            receive_window: self.window,
+            timestamp,
+            sequence_number,
+            next_expected_sequence_number: self.una,
         };
         Segment {
             header,

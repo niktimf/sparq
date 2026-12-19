@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use assert2::{assert, check};
 use bytes::Buf;
 use rstest::rstest;
-use sparq::Latency;
+use sparq::{Latency, Timestamp};
 
 use crate::support::expect::one_packet;
 use crate::support::segment::Segment;
@@ -99,6 +99,24 @@ fn header_timestamps_count_whole_milliseconds_from_the_first_update() {
     // Отметка идёт после номера разговора, команды, фрагмента и окна.
     let ts = (&packet[8..]).get_u32_le();
     assert!(ts == 1240);
+}
+
+#[rstest]
+#[case::ordinary(5_000, 5_020)]
+#[case::wrap(u32::MAX - 19, 0)]
+fn the_header_clock_keeps_the_first_millisecond_reading_as_its_base(
+    #[case] start: u32,
+    #[case] now: u32,
+) {
+    let (mut sut, out) = stream(Latency::Low);
+    sut.update(start).unwrap();
+    sut.send(b"A").unwrap();
+
+    sut.update(now).unwrap();
+
+    let packet = one_packet(&out);
+    let timestamp = Timestamp::from_millis((&packet[8..]).get_u32_le());
+    assert!(timestamp == Timestamp::from_millis(now));
 }
 
 #[test]

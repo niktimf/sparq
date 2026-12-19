@@ -5,8 +5,7 @@ use bytes::BufMut;
 use sparq_wire::Segment;
 use tracing::trace;
 
-use crate::serial::{SequenceNumber, Timestamp};
-use crate::{Error, KcpResult};
+use crate::{Error, KcpResult, SequenceNumber, Timestamp};
 
 /// Received part of a message.
 struct Fragment {
@@ -19,8 +18,8 @@ struct Fragment {
 impl From<Segment<'_>> for Fragment {
     fn from(segment: Segment<'_>) -> Self {
         Self {
-            sn: SequenceNumber::from(segment.header.sn),
-            remaining: segment.header.frg,
+            sn: segment.header.sequence_number,
+            remaining: segment.header.fragments_remaining,
             data: Box::from(segment.payload),
         }
     }
@@ -113,11 +112,11 @@ impl Receiver {
 
     /// Acknowledge a PUSH inside the window and keep its data once.
     pub(crate) fn accept(&mut self, segment: Segment<'_>) {
-        let sn = SequenceNumber::from(segment.header.sn);
+        let sn = segment.header.sequence_number;
         if !sn.is_before(self.next.advance(self.window)) {
             return;
         }
-        let ts = Timestamp::from_millis(segment.header.ts);
+        let ts = segment.header.timestamp;
         self.acks.push(PendingAck { sn, ts });
         if sn.is_before(self.next) {
             return;

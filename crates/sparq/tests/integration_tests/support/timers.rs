@@ -67,7 +67,7 @@ fn pushed(output: &Outbox, sn: u32, data: &[u8], at: fmt::Arguments<'_>) -> bool
     // Команда идёт после четырёх байтов номера разговора.
     assert!(packet[4] == PUSH, "{at}: Alice -> Bob expected PUSH");
     assert!(
-        get_sn(packet) == sn,
+        get_sn(packet).get() == sn,
         "{at}: Alice -> Bob unexpected segment"
     );
     assert!(

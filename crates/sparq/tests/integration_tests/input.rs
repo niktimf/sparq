@@ -2,7 +2,7 @@ use assert2::{assert, check};
 use proptest::collection::vec;
 use proptest::prelude::{any, prop_assert, proptest};
 use rstest::rstest;
-use sparq::{get_conv, get_sn, set_conv, ConversationId, Error, Kcp};
+use sparq::{get_conv, get_sn, set_conv, ConversationId, Error, Kcp, SequenceNumber};
 
 use crate::support::expect::{expect_empty, expect_message};
 use crate::support::outbox::Outbox;
@@ -28,7 +28,7 @@ fn reject_then_receive(datagram: &[u8]) -> sparq::Error {
 #[test]
 fn a_foreign_conversation_is_rejected_without_disrupting_delivery() {
     let mut foreign = Segment::push(0, b"bad");
-    foreign.conv = 8;
+    foreign.conversation_id = 8;
 
     let error = reject_then_receive(&foreign.encode());
 
@@ -40,7 +40,7 @@ fn a_foreign_conversation_is_rejected_without_disrupting_delivery() {
 #[test]
 fn an_unknown_command_is_rejected_without_disrupting_delivery() {
     let mut unknown = Segment::push(0, b"bad");
-    unknown.cmd = 0;
+    unknown.command = 0;
 
     let error = reject_then_receive(&unknown.encode());
 
@@ -97,8 +97,8 @@ fn a_truncated_second_payload_leaves_the_first_message_available() {
 
 fn malformed_foreign_segment() -> Vec<u8> {
     let mut segment = Segment::push(0, b"bad");
-    segment.conv = 8;
-    segment.cmd = 0;
+    segment.conversation_id = 8;
+    segment.command = 0;
     let mut bytes = segment.encode();
     bytes.pop();
     bytes
@@ -129,7 +129,7 @@ fn conversation_zero_rejects_a_foreign_first_segment() {
 fn a_foreign_second_segment_preserves_the_conversation_and_first_message() {
     let (mut sut, _) = session();
     let mut foreign = Segment::push(1, b"bad");
-    foreign.conv = u32::MAX;
+    foreign.conversation_id = u32::MAX;
     let datagram = [Segment::push(0, b"good").encode(), foreign.encode()].concat();
 
     let result = sut.input(&datagram);
@@ -146,14 +146,14 @@ fn a_foreign_second_segment_preserves_the_conversation_and_first_message() {
 fn changing_the_conversation_preserves_the_rest_of_the_segment() {
     let mut segment = Segment::push(0x1234_5678, b"data");
     let mut datagram = segment.encode();
-    segment.conv = 0x89ab_cdef;
-    let id = ConversationId::new(segment.conv);
+    segment.conversation_id = 0x89ab_cdef;
+    let id = ConversationId::new(segment.conversation_id);
 
     set_conv(&mut datagram, id);
 
     check!(datagram == segment.encode());
     check!(get_conv(&datagram) == id);
-    check!(get_sn(&datagram) == 0x1234_5678);
+    check!(get_sn(&datagram) == SequenceNumber::from(0x1234_5678));
 }
 
 proptest! {
@@ -171,12 +171,12 @@ proptest! {
         for segment in segments {
             let packet = segment.encode();
             let result = sut.input(&packet);
-            match segment.cmd {
+            match segment.command {
                 PUSH | ACK | WINDOW_ASK | WINDOW_TELL => {
                     prop_assert!(matches!(result, Ok(n) if n == packet.len()), "{result:?}");
                 }
                 other => {
-                    prop_assert!(matches!(result, Err(Error::UnknownCommand(cmd)) if cmd == other));
+                    prop_assert!(matches!(result, Err(Error::UnknownCommand(code)) if code == other));
                 }
             }
 

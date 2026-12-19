@@ -12,10 +12,9 @@ use super::rtt::RttEstimator;
 use super::segment::{OutgoingSegment, Round, Stamp, Transmission};
 use super::sender::Sender;
 use crate::incoming::Receiver;
-use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::{CongestionControl, FastResend, Latency, Mode, Settings};
 use crate::time::Moment;
-use crate::KcpResult;
+use crate::{KcpResult, SequenceNumber, Timestamp};
 
 /// Whether a segment reached the transmission limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
