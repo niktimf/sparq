@@ -121,14 +121,16 @@ impl<Output> Kcp<Output> {
         self.session.input(buf).map_err(Error::from)
     }
 
-    /// Returns the delay in milliseconds until the next update, assuming
-    /// no intervening calls to [`Self::input`] or [`Self::send`].
+    /// Returns the delay in milliseconds until the next flush, when
+    /// [`Self::update`] sends again. Received datagrams and queued data
+    /// do not change it; a shorter interval does.
     pub fn update_delay(&self, current: u32) -> u32 {
         self.session.update_delay(current)
     }
 
-    /// Returns when [`Self::update_at`] is next due, not earlier than `now`,
-    /// assuming no intervening calls to [`Self::input`] or [`Self::send`].
+    /// Returns when the next flush is due for [`Self::update_at`], not
+    /// earlier than `now`. Received datagrams and queued data do not
+    /// change it; a shorter interval does.
     pub fn next_update_at(&self, now: Instant) -> Instant {
         self.session.next_update_at(now)
     }

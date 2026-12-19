@@ -128,10 +128,6 @@ impl Sender {
         self.get(index).map_or(&[], OutgoingSegment::packet)
     }
 
-    pub(crate) fn segments(&self) -> impl Iterator<Item = &OutgoingSegment> {
-        self.in_flight.iter().filter_map(Slot::waiting)
-    }
-
     /// Segments in flight from `start` on, with their positions.
     pub(crate) fn segments_from(
         &mut self,
@@ -329,7 +325,7 @@ mod tests {
     use proptest::prelude::{prop_assert_eq, prop_oneof, proptest, Just, Strategy};
     use rstest::rstest;
 
-    use super::{OutgoingSegment, Sender};
+    use super::{InFlightIndex, Sender};
     use crate::settings::Mode;
     use crate::SequenceNumber;
 
@@ -456,8 +452,8 @@ mod tests {
                 }
 
                 let numbers: Vec<_> = sut
-                    .segments()
-                    .map(OutgoingSegment::sequence_number)
+                    .segments_from(InFlightIndex::FIRST)
+                    .map(|(_, segment)| segment.sequence_number())
                     .collect();
                 let expected: Vec<_> = model
                     .in_flight

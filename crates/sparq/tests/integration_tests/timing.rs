@@ -34,13 +34,13 @@ fn next_flush_is_due_at_the_clock_boundary(
 
 // Начальный RTO этой версии KCP равен 200 мс. Сбросы в 190 и 210 мс.
 #[rstest]
-#[case::before_timeout(199, 1)]
+#[case::before_timeout(199, 11)]
 #[case::at_timeout(200, 10)]
 #[case::after_timeout(201, 9)]
 #[case::before_flush(209, 1)]
 #[case::at_flush(210, 0)]
 #[case::after_flush_was_due(211, 0)]
-fn an_expired_retry_timer_moves_the_wakeup_to_the_next_flush(
+fn the_wakeup_waits_for_the_next_flush_before_and_after_a_retry_deadline(
     #[case] elapsed_ms: u32,
     #[case] expected_ms: u32,
     #[values(200_u32, HALF_TURN, 0_u32)] deadline: u32,
@@ -82,7 +82,8 @@ fn a_timeout_between_flushes_retransmits_only_at_the_next_flush() {
     sut.send(b"A").unwrap();
     let first = push_times(&mut sut, &output, (0..=220).step_by(20), 0, b"A");
     assert!(first == [0]);
-    assert!(sut.update_delay(220) == 5);
+    // Срок повтора A наступает в 225 мс, следующий сброс в 240 мс.
+    assert!(sut.update_delay(220) == 20);
 
     sut.update(225).unwrap();
 

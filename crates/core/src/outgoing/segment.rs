@@ -98,14 +98,6 @@ impl OutgoingSegment {
         }
     }
 
-    /// Time left until the next transmission, or `None` when it is due.
-    pub(crate) fn wait(&self, now: Moment) -> Option<Duration> {
-        match self.state {
-            State::New => None,
-            State::Sent(timer) => now.until(timer.deadline),
-        }
-    }
-
     /// The PUSH as written in the flush that `stamp` describes, after
     /// [`Self::prepare`] in that flush.
     fn header(&self, stamp: &Stamp) -> Header {

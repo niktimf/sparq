@@ -303,16 +303,18 @@ impl Session {
         Flush::acks_only(self)
     }
 
-    /// Return the delay in milliseconds until the next [`Self::update`].
-    /// Recompute after receiving a datagram or queuing more data.
+    /// Return the delay in milliseconds until the next flush, when
+    /// [`Self::update`] sends again. A retransmission timeout that expires
+    /// earlier does not shorten the delay: the segment goes out in that
+    /// flush. Recompute after changing the interval.
     pub fn update_delay(&self, current: u32) -> u32 {
         let current = Timestamp::from_millis(current);
         let wait = self.wait(Reading::Millis(current));
         ceil_millis(wait)
     }
 
-    /// Return when [`Self::update_at`] is next due, not earlier than `now`.
-    /// Recompute after receiving a datagram or queuing more data.
+    /// Return when the next flush is due for [`Self::update_at`], not
+    /// earlier than `now`. Recompute after changing the interval.
     pub fn next_update_at(&self, now: Instant) -> Instant {
         let wait = self.wait(Reading::Instant(now));
         now.checked_add(wait).unwrap_or(now)
@@ -330,12 +332,11 @@ impl Session {
         }
     }
 
-    // Until the next flush or the earliest retransmission.
+    // `update` resends only in a flush, so a retransmission timeout that
+    // expires earlier is no reason to wake.
     fn wait(&self, reading: Reading) -> Duration {
         let at = self.clock.moment_at(reading);
-        self.clock
-            .until_flush(at)
-            .map_or(Duration::ZERO, |limit| self.outgoing.wait(at, limit))
+        self.clock.until_flush(at).unwrap_or_default()
     }
 }
 

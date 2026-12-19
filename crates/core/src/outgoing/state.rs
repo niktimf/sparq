@@ -183,16 +183,6 @@ impl Outgoing {
         self.probe.tell();
     }
 
-    /// Time from `at` until the earliest retransmission, at most `limit`.
-    pub(crate) fn wait(&self, at: Moment, limit: Duration) -> Duration {
-        // update resends only at the next flush; ikcp.c returns 0 here.
-        self.sender
-            .segments()
-            .map(|segment| segment.wait(at))
-            .try_fold(limit, |wait, left| left.map(|left| wait.min(left)))
-            .unwrap_or(limit)
-    }
-
     /// Query a closed remote window with a growing wait.
     pub(crate) fn schedule_probe(&mut self, now: Moment) {
         self.probe.schedule(now, self.remote_window);
