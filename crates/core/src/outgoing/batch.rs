@@ -80,7 +80,8 @@ impl SendBatch {
         };
         let round = &self.round;
         let (index, transmission) = sender.find_map_from(start, |index, segment| {
-            Some((index, segment.prepare(round)?))
+            let transmission = segment.prepare(round)?;
+            Some((index, transmission))
         })?;
         self.outcome = self.outcome.merge(transmission);
         self.position = Position::Prepared(index);

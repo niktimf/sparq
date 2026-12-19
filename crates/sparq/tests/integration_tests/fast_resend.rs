@@ -2,11 +2,11 @@ use assert2::{assert, check};
 use rstest::rstest;
 use std::num::{NonZeroU16, NonZeroU32};
 
-use sparq::{CongestionControl, ConversationId, FastResend, Kcp, Settings};
+use sparq::{CongestionControl, ConversationId, Error, FastResend, Kcp, Latency, Settings};
 
 use crate::support::outbox::Outbox;
 use crate::support::segment::{numbers, Segment, PUSH};
-use crate::support::sessions::{low_latency, widen_windows};
+use crate::support::sessions::{low_latency, stream, widen_windows};
 
 #[rstest]
 #[case::older(vec![Segment::ack(1, 999)], &[0], &[])]
@@ -34,6 +34,72 @@ fn acks_in_one_datagram_trigger_fast_resends_up_to_the_highest_eligible_number(
     };
     check!(numbers(&out, PUSH) == expected);
     check!(sut.pending_segments() == 4 - acks.len());
+}
+
+#[test]
+fn pausing_fast_resend_preserves_earlier_acks_and_excludes_acks_during_the_pause() {
+    let (mut sut, out) = four_segments_sent_at_1000();
+    let after_two = FastResend::After(NonZeroU32::new(2).unwrap());
+    sut.set_fast_resend(after_two);
+    sut.input(&Segment::ack(1, 1000).encode()).unwrap();
+
+    sut.set_fast_resend(FastResend::Off);
+    sut.input(&Segment::ack(2, 1000).encode()).unwrap();
+    sut.set_fast_resend(after_two);
+    sut.update(1020).unwrap();
+
+    check!(sut.pending_segments() == 2);
+    check!(numbers(&out, PUSH).is_empty());
+
+    sut.input(&Segment::ack(3, 1000).encode()).unwrap();
+    sut.update(1040).unwrap();
+
+    check!(numbers(&out, PUSH) == [0]);
+    check!(sut.pending_segments() == 1);
+}
+
+#[test]
+fn fast_resends_and_window_updates_skip_a_run_of_out_of_order_acks() {
+    let (mut sut, out) = stream(Latency::Low);
+    sut.set_send_window(NonZeroU16::new(8).unwrap());
+    sut.set_fast_resend(FastResend::After(NonZeroU32::MIN));
+    sut.send(&vec![0; 19 * sut.mss()]).unwrap();
+    sut.update(1000).unwrap();
+    assert!(numbers(&out, PUSH) == [0, 1, 2, 3, 4, 5, 6, 7]);
+    sut.input(&Segment::window(1024, 5).encode()).unwrap();
+    sut.flush().unwrap();
+    assert!(numbers(&out, PUSH) == [8, 9, 10, 11, 12]);
+
+    // ACK 8 соединяет 6..=7 и 9. Повторный ACK 7 не освобождает место.
+    for number in [6, 9, 7, 8, 7, 11] {
+        sut.input(&Segment::ack(number, 1000).encode()).unwrap();
+    }
+    sut.update(1020).unwrap();
+
+    check!(numbers(&out, PUSH) == [5, 10]);
+    check!(sut.pending_segments() == 9);
+
+    // Номера 8 и 9 уже подтверждены. Новое окно начинается с 10.
+    sut.input(&Segment::window(1024, 8).encode()).unwrap();
+    sut.update(1040).unwrap();
+
+    check!(numbers(&out, PUSH) == [13, 14, 15, 16, 17]);
+    check!(sut.pending_segments() == 8);
+}
+
+#[test]
+fn an_ack_before_an_invalid_command_retires_its_segment_without_triggering_a_fast_resend() {
+    let (mut sut, out) = four_segments_sent_at_1000();
+    let mut invalid = Segment::window(1024, 0);
+    invalid.command = 0;
+    let datagram = [Segment::ack(2, 1000).encode(), invalid.encode()].concat();
+
+    let result = sut.input(&datagram);
+    sut.update(1020).unwrap();
+
+    check!(let Err(Error::UnknownCommand(0)) = result);
+    check!(sut.pending_segments() == 3);
+    check!(numbers(&out, PUSH).is_empty());
 }
 
 #[test]

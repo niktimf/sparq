@@ -52,6 +52,8 @@ impl Latency {
 /// Resend of a segment after ACKs for later segments, before its timeout.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FastResend {
+    /// Disable fast resends. Existing fast ACK counts are preserved, but
+    /// ACKs received while disabled do not count toward the threshold.
     #[default]
     Off,
     /// Resend after this many ACKs for later segments.

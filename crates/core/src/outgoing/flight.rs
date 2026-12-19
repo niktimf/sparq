@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
 use super::segment::OutgoingSegment;
@@ -10,10 +11,10 @@ struct Run {
     /// Slots from this one to the end of its run. Exact in the first slot
     /// of a run. In a later slot it may end at a slot acknowledged since,
     /// never past a waiting one.
-    ahead: usize,
+    ahead: NonZeroUsize,
     /// Slots from the start of the run to this one. Exact in the last
     /// slot of a run only.
-    behind: usize,
+    behind: NonZeroUsize,
 }
 
 /// Place of one number in the flight.
@@ -106,17 +107,19 @@ impl Flight {
         let behind = index
             .checked_sub(1)
             .and_then(|before| self.run(before))
-            .map_or(0, |run| run.behind);
-        let ahead = self.run(index + 1).map_or(0, |run| run.ahead);
+            .map_or(0, |run| run.behind.get());
+        let ahead = self.run(index + 1).map_or(0, |run| run.ahead.get());
         let Some(slot @ Slot::Waiting(_)) = self.slots.get_mut(index) else {
             return;
         };
+        let to_end = NonZeroUsize::MIN.saturating_add(ahead);
+        let from_start = NonZeroUsize::MIN.saturating_add(behind);
         *slot = Slot::Acknowledged(Run {
-            ahead: ahead + 1,
-            behind: behind + 1,
+            ahead: to_end,
+            behind: from_start,
         });
         self.waiting -= 1;
-        let length = behind + 1 + ahead;
+        let length = from_start.saturating_add(ahead);
         if let Some(Slot::Acknowledged(first)) = self.slots.get_mut(index - behind) {
             first.ahead = length;
         }
@@ -136,7 +139,8 @@ impl Flight {
     }
 
     /// The first result `visit` gives for a waiting segment at a position
-    /// in `range`. A run of acknowledged slots takes one step.
+    /// in `range`. A run takes one step from its first slot. Starting
+    /// inside a run may take several steps to reach the next segment.
     pub(super) fn find_map<R>(
         &mut self,
         range: Range<usize>,
@@ -156,7 +160,7 @@ impl Flight {
                         }
                         index += 1;
                     }
-                    Slot::Acknowledged(run) => index += run.ahead,
+                    Slot::Acknowledged(run) => index += run.ahead.get(),
                 }
             }
             first += part.len();
@@ -176,8 +180,8 @@ impl Flight {
             let Some(Slot::Acknowledged(run)) = self.slots.front() else {
                 return;
             };
-            let run = run.ahead.clamp(1, self.slots.len());
-            self.slots.drain(..run);
+            let length = run.ahead.get();
+            self.slots.drain(..length);
         }
     }
 }

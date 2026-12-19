@@ -125,6 +125,10 @@ impl Outgoing {
         self.fast_resend = fast_resend;
     }
 
+    pub(crate) fn fast_resend_enabled(&self) -> bool {
+        matches!(self.fast_resend, FastResend::After(_))
+    }
+
     pub(crate) fn set_max_transmissions(&mut self, transmissions: NonZeroU32) {
         self.max_transmissions = transmissions;
     }

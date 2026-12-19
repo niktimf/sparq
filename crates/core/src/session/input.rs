@@ -116,11 +116,14 @@ impl<'s> Input<'s> {
             Command::Ack => {
                 self.outgoing
                     .acknowledge(sequence_number, timestamp, self.now, self.interval);
-                let ack = LatestAck {
-                    sequence_number,
-                    timestamp,
-                };
-                self.latest = Some(self.latest.map_or(ack, |known| known.update(ack)));
+                if self.outgoing.fast_resend_enabled() {
+                    let ack = LatestAck {
+                        sequence_number,
+                        timestamp,
+                    };
+                    let latest = self.latest.map_or(ack, |known| known.update(ack));
+                    self.latest = Some(latest);
+                }
             }
             Command::Push => {
                 trace!(
