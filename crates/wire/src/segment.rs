@@ -24,6 +24,28 @@ pub struct Header {
     pub una: u32,
 }
 
+impl Header {
+    /// Encode the header separately for a payload already in place.
+    ///
+    /// # Errors
+    /// The length field cannot represent more than `u32::MAX` bytes.
+    #[inline]
+    pub fn encode(&self, payload_len: usize) -> Result<[u8; KCP_OVERHEAD], EncodeError> {
+        let len = u32::try_from(payload_len).map_err(|_| EncodeError(payload_len))?;
+        let mut bytes = [0; KCP_OVERHEAD];
+        let mut out = &mut bytes[..];
+        out.put_u32_le(self.conv);
+        out.put_u8(u8::from(self.cmd));
+        out.put_u8(self.frg);
+        out.put_u16_le(self.wnd);
+        out.put_u32_le(self.ts);
+        out.put_u32_le(self.sn);
+        out.put_u32_le(self.una);
+        out.put_u32_le(len);
+        Ok(bytes)
+    }
+}
+
 /// A segment borrowing its payload from the caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Segment<'a> {
@@ -41,16 +63,9 @@ impl Segment<'_> {
     /// # Errors
     /// If the payload length exceeds `u32::MAX`, the datagram stays unchanged.
     pub fn encode(&self, out: &mut BytesMut) -> Result<(), EncodeError> {
-        let len = u32::try_from(self.payload.len()).map_err(|_| EncodeError(self.payload.len()))?;
+        let header = self.header.encode(self.payload.len())?;
         out.reserve(self.encoded_len());
-        out.put_u32_le(self.header.conv);
-        out.put_u8(u8::from(self.header.cmd));
-        out.put_u8(self.header.frg);
-        out.put_u16_le(self.header.wnd);
-        out.put_u32_le(self.header.ts);
-        out.put_u32_le(self.header.sn);
-        out.put_u32_le(self.header.una);
-        out.put_u32_le(len);
+        out.put_slice(&header);
         out.put_slice(self.payload);
         Ok(())
     }

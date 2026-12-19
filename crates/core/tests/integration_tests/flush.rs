@@ -209,3 +209,69 @@ fn a_push_waiting_behind_unsent_acks_starts_its_timer_without_killing_the_link()
     check!(decode(data).unwrap().0.payload == b"A");
     check!(sut.is_dead_link());
 }
+
+fn cancelled_full_datagram() -> (Session, Vec<u8>) {
+    let mut sut = Session::new(ConversationId::new(7));
+    sut.set_mtu(50).unwrap();
+    sut.set_settings(low_latency());
+    sut.send(&[42; 26]).unwrap();
+    let pending = {
+        let cancelled = sut.update(0).unwrap();
+        cancelled.datagram().unwrap().to_vec()
+    };
+    (sut, pending)
+}
+
+#[test]
+fn an_ack_cannot_discard_a_full_datagram_waiting_for_write_confirmation() {
+    let (mut sut, pending) = cancelled_full_datagram();
+
+    sut.input(&packet(128, &[(Ack, 0, 0)])).unwrap();
+
+    check!(sut.pending_segments() == 0);
+    check!(drain(sut.flush().unwrap()) == [pending]);
+    check!(drain(sut.update(200).unwrap()).is_empty());
+}
+
+#[test]
+fn a_larger_mtu_fits_the_cancelled_datagram_and_its_timed_retry_together() {
+    let (mut sut, pending) = cancelled_full_datagram();
+    sut.set_mtu(100).unwrap();
+
+    let packets = drain(sut.update(200).unwrap());
+
+    assert!(let [data] = packets.as_slice());
+    assert!(let Some(rest) = data.strip_prefix(pending.as_slice()));
+    let (retry, tail) = decode(rest).unwrap();
+    let (mut expected, _) = decode(&pending).unwrap();
+    expected.header.ts = 200;
+    check!(retry == expected);
+    check!(tail.is_empty());
+}
+
+#[rstest]
+#[case::single_write(26)]
+#[case::one_byte_at_a_time(1)]
+fn retrying_a_full_stream_segment_refreshes_only_the_header(#[case] write_size: usize) {
+    let mut sut = Session::new_stream(ConversationId::new(7));
+    sut.set_mtu(50).unwrap();
+    sut.set_settings(low_latency());
+    for chunk in b"abcdefghijklmnopqrstuvwxyz".chunks(write_size) {
+        sut.send(chunk).unwrap();
+    }
+    let packets = drain(sut.update(0).unwrap());
+    assert!(let [first] = packets.as_slice());
+    check!(decode(first).unwrap().0.payload == b"abcdefghijklmnopqrstuvwxyz");
+    sut.input(&packet(128, &[(Push, 0, 11)])).unwrap();
+    drop(drain(sut.flush().unwrap()));
+
+    let retries = drain(sut.update(200).unwrap());
+
+    assert!(let [retry] = retries.as_slice());
+    let (segment, tail) = decode(retry).unwrap();
+    let header = segment.header;
+    check!((header.cmd, header.sn, header.ts) == (Push, 0, 200));
+    check!((header.wnd, header.una) == (127, 1));
+    check!(segment.payload == b"abcdefghijklmnopqrstuvwxyz");
+    check!(tail.is_empty());
+}

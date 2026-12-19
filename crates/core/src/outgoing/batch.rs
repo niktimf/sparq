@@ -56,7 +56,7 @@ impl SendBatch {
     }
 
     /// What every PUSH of this flush carries.
-    pub(super) fn stamp(&self) -> &Stamp {
+    pub(crate) fn stamp(&self) -> &Stamp {
         &self.round.stamp
     }
 

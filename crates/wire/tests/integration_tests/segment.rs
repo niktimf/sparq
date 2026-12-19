@@ -25,6 +25,33 @@ fn push() -> Segment<'static> {
     }
 }
 
+#[rstest]
+#[case::empty(0, [0; 4])]
+#[case::multibyte(0x1716_1514, [20, 21, 22, 23])]
+#[case::below_maximum(0xffff_fffe, [254, 255, 255, 255])]
+#[case::maximum(0xffff_ffff, [255; 4])]
+fn a_standalone_header_ends_with_the_little_endian_payload_length(
+    #[case] len: usize,
+    #[case] encoded: [u8; 4],
+) {
+    let sut = push().header;
+
+    let bytes = sut.encode(len).unwrap();
+
+    assert!(bytes[..] == [&PUSH[..20], &encoded].concat());
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_first_length_beyond_the_wire_limit_is_reported_without_truncation() {
+    let sut = push().header;
+    let len = 1usize << 32;
+
+    let result = sut.encode(len);
+
+    assert!(result == Err(sparq_wire::EncodeError(len)));
+}
+
 #[test]
 fn a_push_appends_its_little_endian_header_and_payload_after_existing_bytes() {
     let sut = push();

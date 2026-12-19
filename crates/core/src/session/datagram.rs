@@ -3,6 +3,7 @@ use std::fmt;
 use bytes::BytesMut;
 use sparq_wire::{Segment, KCP_OVERHEAD};
 
+use crate::outgoing::{Outgoing, OutgoingSegment, Stamp};
 use crate::{Error, KcpResult};
 
 /// Maximum transmission unit in bytes.
@@ -66,6 +67,8 @@ pub(super) enum Placement {
 /// The datagram being assembled or waiting for a successful write.
 pub(super) struct Datagram {
     buf: BytesMut,
+    /// Full packet in the send window. The assembly buffer is then empty.
+    direct: Option<usize>,
     mtu: Mtu,
 }
 
@@ -73,6 +76,7 @@ impl fmt::Debug for Datagram {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Datagram")
             .field("buf.len", &self.buf.len())
+            .field("direct", &self.direct)
             .field("mtu", &self.mtu)
             .finish()
     }
@@ -82,6 +86,7 @@ impl Datagram {
     pub(super) fn new(mtu: Mtu) -> Self {
         Self {
             buf: BytesMut::new(),
+            direct: None,
             mtu,
         }
     }
@@ -94,16 +99,44 @@ impl Datagram {
         self.mtu = mtu;
     }
 
-    pub(super) fn bytes(&self) -> &[u8] {
-        &self.buf
+    pub(super) fn bytes<'a>(&'a self, outgoing: &'a Outgoing) -> &'a [u8] {
+        match self.direct {
+            Some(index) => outgoing.packet(index),
+            None => &self.buf,
+        }
+    }
+
+    // After cancellation, an ACK can remove the packet or a retry
+    // can overwrite its header before the next successful write.
+    pub(super) fn retain_pending(&mut self, outgoing: &Outgoing) {
+        if let Some(index) = self.direct.take() {
+            self.buf.extend_from_slice(outgoing.packet(index));
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.direct.is_none() && self.buf.is_empty()
     }
 
     pub(super) fn clear(&mut self) {
+        self.direct = None;
         self.buf.clear();
+    }
+
+    pub(super) fn push_data(
+        &mut self,
+        index: usize,
+        segment: &mut OutgoingSegment,
+        stamp: &Stamp,
+    ) -> KcpResult<Placement> {
+        if self.direct.is_some() {
+            return Ok(Placement::NextDatagram);
+        }
+        if self.buf.is_empty() && segment.write_packet(stamp, self.mtu.get())? {
+            self.direct = Some(index);
+            return Ok(Placement::Written);
+        }
+        self.push(&segment.as_segment(stamp))
     }
 
     /// Append `segment` if it fits within the MTU.

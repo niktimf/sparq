@@ -2,14 +2,14 @@ use std::fmt;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use bytes::BytesMut;
 use sparq_wire::{Command, Header, Segment};
 
+use super::fragment::Fragment;
 use super::rtt::RttEstimator;
 use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::{FastResend, Latency};
 use crate::time::Moment;
-use crate::ConversationId;
+use crate::{ConversationId, KcpResult};
 
 /// Why a segment goes out in the current flush.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,20 +60,16 @@ enum State {
 
 /// A numbered PUSH that waits for its ACK.
 pub(crate) struct OutgoingSegment {
-    sn: SequenceNumber,
-    /// Fragments that follow in the same message; zero for the last one
-    /// and in stream mode.
-    remaining: u8,
-    data: BytesMut,
+    fragment: Fragment<SequenceNumber>,
     state: State,
 }
 
 impl fmt::Debug for OutgoingSegment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OutgoingSegment")
-            .field("sn", &self.sn)
-            .field("remaining", &self.remaining)
-            .field("data.len", &self.data.len())
+            .field("sn", &self.fragment.sn)
+            .field("remaining", &self.fragment.remaining)
+            .field("data.len", &self.fragment.payload().len())
             .field("state", &self.state)
             .finish()
     }
@@ -83,17 +79,16 @@ impl OutgoingSegment {
     // ikcp.c IKCP_FASTACK_LIMIT: later transmissions wait for the timeout.
     const FAST_RESEND_LIMIT: u32 = 5;
 
-    pub(crate) fn new(sn: SequenceNumber, remaining: u8, data: BytesMut) -> Self {
+    pub(super) fn new(sn: SequenceNumber, queued: Fragment) -> Self {
+        let fragment = queued.number(sn);
         Self {
-            sn,
-            remaining,
-            data,
+            fragment,
             state: State::New,
         }
     }
 
     pub(crate) fn sn(&self) -> SequenceNumber {
-        self.sn
+        self.fragment.sn
     }
 
     pub(crate) fn attempts(&self) -> u32 {
@@ -113,20 +108,30 @@ impl OutgoingSegment {
 
     /// The PUSH as written in the flush that `stamp` describes, after
     /// [`Self::prepare`] in that flush.
-    pub(crate) fn as_segment(&self, stamp: &Stamp) -> Segment<'_> {
-        let header = Header {
+    fn header(&self, stamp: &Stamp) -> Header {
+        Header {
             conv: stamp.conv.get(),
             cmd: Command::Push,
-            frg: self.remaining,
+            frg: self.fragment.remaining,
             wnd: stamp.window,
             ts: stamp.ts.as_millis(),
-            sn: self.sn.get(),
+            sn: self.fragment.sn.get(),
             una: stamp.una.get(),
-        };
-        Segment {
-            header,
-            payload: &self.data,
         }
+    }
+
+    pub(crate) fn as_segment(&self, stamp: &Stamp) -> Segment<'_> {
+        let header = self.header(stamp);
+        let payload = self.fragment.payload();
+        Segment { header, payload }
+    }
+
+    pub(crate) fn write_packet(&mut self, stamp: &Stamp, mtu: usize) -> KcpResult<bool> {
+        self.fragment.write_packet(self.header(stamp), mtu)
+    }
+
+    pub(super) fn packet(&self) -> &[u8] {
+        self.fragment.packet()
     }
 
     /// Count an ACK for a later segment sent at `acked_at`.

@@ -5,24 +5,17 @@ use std::mem;
 use bytes::{Buf, BytesMut};
 use tracing::trace;
 
+use super::fragment::Fragment;
 use super::segment::OutgoingSegment;
 use crate::incoming::Receiver;
 use crate::serial::{SequenceNumber, Timestamp};
 use crate::settings::Mode;
 use crate::{Error, KcpResult};
 
-/// Part of a message that waits for a sequence number.
-struct Queued {
-    /// Fragments that follow in the same message; zero for the last one
-    /// and in stream mode.
-    remaining: u8,
-    data: BytesMut,
-}
-
 /// Queues outgoing data and tracks segments until the peer acknowledges
 /// them.
 pub(crate) struct Sender {
-    queue: VecDeque<Queued>,
+    queue: VecDeque<Fragment>,
     /// Numbered segments without an ACK, in the order of their numbers.
     in_flight: VecDeque<OutgoingSegment>,
     /// Number for the next segment taken from `queue`.
@@ -78,6 +71,14 @@ impl Sender {
         self.in_flight.get(index)
     }
 
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut OutgoingSegment> {
+        self.in_flight.get_mut(index)
+    }
+
+    pub(crate) fn packet(&self, index: usize) -> &[u8] {
+        self.in_flight[index].packet()
+    }
+
     pub(crate) fn segments(&self) -> impl Iterator<Item = &OutgoingSegment> {
         self.in_flight.iter()
     }
@@ -89,8 +90,8 @@ impl Sender {
     /// Split `data` into segments of at most `mss` bytes and return the
     /// number of bytes accepted.
     pub(crate) fn enqueue(&mut self, mut data: &[u8], mss: usize, mode: Mode) -> KcpResult<usize> {
-        self.enqueue_with(&mut data, mss, mode, |data, len| {
-            let part = BytesMut::from(&data[..len]);
+        self.enqueue_with(&mut data, mss, mode, |data, len, remaining| {
+            let part = Fragment::copy(remaining, &data[..len], mss);
             data.advance(len);
             part
         })
@@ -102,15 +103,16 @@ impl Sender {
         mss: usize,
         mode: Mode,
     ) -> KcpResult<usize> {
-        self.enqueue_with(data, mss, mode, |data, len| {
-            if len == 0 {
+        self.enqueue_with(data, mss, mode, |data, len, remaining| {
+            let bytes = if len == 0 {
                 BytesMut::new()
             } else if len == data.len() {
                 // Splitting the whole buffer would add a reference count.
                 mem::take(data)
             } else {
                 data.split_to(len)
-            }
+            };
+            Fragment::new(remaining, bytes)
         })
     }
 
@@ -124,7 +126,7 @@ impl Sender {
             .queue
             .drain(..usize::from(count))
             .zip(numbers)
-            .map(|(queued, sn)| OutgoingSegment::new(sn, queued.remaining, queued.data));
+            .map(|(queued, sn)| OutgoingSegment::new(sn, queued));
         self.in_flight.extend(admitted);
         self.next = first.advance(count);
     }
@@ -164,7 +166,7 @@ impl Sender {
         data: &mut B,
         mss: usize,
         mode: Mode,
-        take: impl Fn(&mut B, usize) -> BytesMut,
+        take: impl Fn(&mut B, usize, u8) -> Fragment,
     ) -> KcpResult<usize> {
         let len = data.remaining();
         if mode == Mode::Stream {
@@ -189,8 +191,7 @@ impl Sender {
                 Mode::Stream => 0,
             };
             let size = data.remaining().min(mss);
-            let data = take(data, size);
-            Queued { remaining, data }
+            take(data, size, remaining)
         });
         self.queue.extend(queued);
         Ok(len)
@@ -215,15 +216,15 @@ impl Sender {
         let Some(last) = self.queue.back_mut() else {
             return 0;
         };
-        let room = mss.saturating_sub(last.data.len());
+        let room = mss.saturating_sub(last.payload().len());
         let head = &data[..room.min(data.len())];
         trace!(
             mss,
-            len = last.data.len(),
+            len = last.payload().len(),
             added = head.len(),
             "stream write extends the last segment"
         );
-        last.data.extend_from_slice(head);
+        last.extend(head, mss);
         head.len()
     }
 

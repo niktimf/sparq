@@ -120,7 +120,9 @@ impl<'a> Flush<'a> {
     /// Borrow the same datagram until the next [`advance`](Self::advance).
     /// `None` ends this operation even if the session retained buffered ACKs.
     pub fn datagram(&self) -> Option<&[u8]> {
-        self.resume.as_ref().map(|_| self.session.datagram.bytes())
+        self.resume
+            .as_ref()
+            .map(|_| self.session.datagram.bytes(&self.session.outgoing))
     }
 
     /// Confirm a successful write and prepare the next datagram.
@@ -152,6 +154,7 @@ impl<'a> Flush<'a> {
     }
 
     fn start(session: &'a mut Session, scope: Scope) -> KcpResult<Self> {
+        session.datagram.retain_pending(&session.outgoing);
         let resume = Self::fill_acks(session, 0, scope)?;
         Ok(Self { session, resume })
     }
@@ -216,8 +219,9 @@ impl<'a> Flush<'a> {
     }
 
     fn fill_data(session: &mut Session, mut batch: SendBatch) -> KcpResult<Option<Resume>> {
-        while let Some(segment) = session.outgoing.next_due(&mut batch) {
-            if session.datagram.push(&segment)? == Placement::NextDatagram {
+        while let Some((index, segment)) = session.outgoing.next_due(&mut batch) {
+            let placement = session.datagram.push_data(index, segment, batch.stamp())?;
+            if placement == Placement::NextDatagram {
                 return Ok(Some(Resume::Push(batch)));
             }
             session.outgoing.sent(&mut batch);

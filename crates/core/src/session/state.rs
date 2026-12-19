@@ -254,6 +254,7 @@ impl Session {
     pub fn input(&mut self, buf: &[u8]) -> KcpResult<usize> {
         let mss = self.mss();
         let mut segments = Segments::new(buf)?;
+        self.datagram.retain_pending(&self.outgoing);
         let mut input = Input::new(&mut self.outgoing, &mut self.receiver, &self.clock);
         while let Some(segment) = segments.next_segment(self.conversation_id)? {
             input.apply(segment);

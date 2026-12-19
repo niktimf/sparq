@@ -2,14 +2,14 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bytes::BytesMut;
-use sparq_wire::{Command, Segment};
+use sparq_wire::Command;
 use tracing::trace;
 
 use super::batch::SendBatch;
 use super::congestion::CongestionWindow;
 use super::probe::WindowProbe;
 use super::rtt::RttEstimator;
-use super::segment::{Round, Stamp, Transmission};
+use super::segment::{OutgoingSegment, Round, Stamp, Transmission};
 use super::sender::Sender;
 use crate::incoming::Receiver;
 use crate::serial::{SequenceNumber, Timestamp};
@@ -228,7 +228,10 @@ impl Outgoing {
 
     /// The next segment to write in this flush: the one that did not fit
     /// the last datagram, or the next due one, prepared now.
-    pub(crate) fn next_due(&mut self, batch: &mut SendBatch) -> Option<Segment<'_>> {
+    pub(crate) fn next_due(
+        &mut self,
+        batch: &mut SendBatch,
+    ) -> Option<(usize, &mut OutgoingSegment)> {
         let index = match batch.prepared() {
             Some(index) => index,
             None => {
@@ -239,9 +242,12 @@ impl Outgoing {
                 index
             }
         };
-        self.sender
-            .get(index)
-            .map(|segment| segment.as_segment(batch.stamp()))
+        let segment = self.sender.get_mut(index)?;
+        Some((index, segment))
+    }
+
+    pub(crate) fn packet(&self, index: usize) -> &[u8] {
+        self.sender.packet(index)
     }
 
     /// Record that the segment from [`Self::next_due`] is in a datagram.
